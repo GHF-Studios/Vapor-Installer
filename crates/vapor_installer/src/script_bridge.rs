@@ -101,15 +101,20 @@ pub(crate) fn run_ide_workflow() -> Result<(), String> {
 }
 
 pub(crate) fn install_managed_toolchain() -> Result<(), String> {
-    let installation = vapor_core::VaporInstallation::discover()
-        .map_err(|error| error.to_string())?;
-    reconcile_developer_environment(&installation).map(|repair| {
-        if repair.changed() {
-            println!("Vapor Developer environment was installed or repaired.");
-        } else {
-            println!("Vapor Developer environment is already ready.");
-        }
-    })
+    let mut toolchain = vapor_core::BuildToolchain::discover().map_err(|error| error.to_string())?;
+    let repair = toolchain.reconcile().map_err(|error| error.to_string())?;
+    if !repair.status.is_ready() {
+        return Err(
+            "Vapor build toolchain setup completed without all declared targets being ready"
+                .to_owned(),
+        );
+    }
+    if repair.changed() {
+        println!("Vapor-managed build toolchain was installed or repaired.");
+    } else {
+        println!("Vapor-managed build toolchain is already ready.");
+    }
+    Ok(())
 }
 
 pub(crate) fn patch_rustrover() -> Result<(), String> {

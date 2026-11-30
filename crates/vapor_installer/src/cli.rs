@@ -96,7 +96,7 @@ pub fn help_text() -> String {
         "",
         "Runtime shape",
         "  `app` manages independently versioned Vapor releases in canonical Vapor User Data and does not require a Steam app root or developer tools.",
-        "  `dev-env install` and `toolchain install` reconcile the same Core-owned Developer capabilities; the Player receipt remains a separate setup step.",
+        "  `dev-env install` reconciles the full Developer role; `toolchain install` prepares only Vapor-managed Rust/Cargo and declared cross-target linkers without changing role.",
     ]
     .join("\n")
 }
@@ -400,7 +400,7 @@ fn run_toolchain(mut args: Vec<String>) -> Result<(), String> {
     };
     match command.as_str() {
         "install" if args.as_slice() == ["--dry-run"] => {
-            println!("dry-run: would reconcile Vapor's Developer capabilities in User Data");
+            println!("dry-run: would install Rust/Cargo and cross tools in Vapor User Data");
             Ok(())
         }
         "install" if args.is_empty() => script_bridge::install_managed_toolchain(),
