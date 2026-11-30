@@ -109,6 +109,9 @@ it opens the full install/update/repair/version/uninstall UI;
 `vapor-setup install [--channel stable] [--print-root]` performs the same
 signed install headlessly for managed bootstrap automation. It does not
 require Steam or another Vapor installation and is excluded from Steam depots.
+`--print-root-file PATH` writes the installed release root for automation
+launched from a Windows GUI-subsystem executable, where captured stdout is
+unavailable.
 The release bundle publishes it as a separate immutable asset whose size and
 SHA-256 are covered by the signed release manifest. Client CI is being extended
 to download that detached executable by its signed manifest digest and exercise
