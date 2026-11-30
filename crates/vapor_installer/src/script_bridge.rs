@@ -61,8 +61,8 @@ pub(crate) fn install(app_root: Option<&Path>, quiet: bool) -> Result<(), String
         None => vapor_core::VaporInstallation::discover(),
     }
     .map_err(|error| error.to_string())?;
-    let report = vapor_core::install_installation_for(&installation)
-        .map_err(|error| error.to_string())?;
+    let report =
+        vapor_core::install_installation_for(&installation).map_err(|error| error.to_string())?;
     if !quiet {
         println!("Vapor installed for this user");
         println!("  Home: {}", report.installation_root.display());
@@ -101,7 +101,15 @@ pub(crate) fn run_ide_workflow() -> Result<(), String> {
 }
 
 pub(crate) fn install_managed_toolchain() -> Result<(), String> {
-    vapor_tools::install_managed_toolchain_main()
+    let installation = vapor_core::VaporInstallation::discover()
+        .map_err(|error| error.to_string())?;
+    reconcile_developer_environment(&installation).map(|repair| {
+        if repair.changed() {
+            println!("Vapor Developer environment was installed or repaired.");
+        } else {
+            println!("Vapor Developer environment is already ready.");
+        }
+    })
 }
 
 pub(crate) fn patch_rustrover() -> Result<(), String> {
@@ -118,14 +126,28 @@ pub(crate) fn setup_development_for_with_progress(
 ) -> Result<(), String> {
     let installation = vapor_core::VaporInstallation::from_explicit_root(app_root.to_path_buf())
         .map_err(|error| error.to_string())?;
-    vapor_tools::setup_development_with_git(app_root, &mut report_progress, |progress| {
-        let report = vapor_core::managed_git::ensure_installed(&installation, |message| {
-            progress(message);
-        })
-        .map_err(|error| error.to_string())?;
-        println!("Vapor-managed Git {} ready at {}", report.version, report.path.display());
-        Ok(())
-    })
+    report_progress("Preparing Player prerequisites");
+    vapor_tools::setup_player_for(&installation.root)?;
+    report_progress("Reconciling the Vapor Developer environment");
+    let repair = reconcile_developer_environment(&installation)?;
+    report_progress("Vapor Developer environment ready");
+    if repair.changed() {
+        println!("Vapor Developer environment was installed or repaired.");
+    } else {
+        println!("Vapor Developer environment is already ready.");
+    }
+    Ok(())
+}
+
+fn reconcile_developer_environment(
+    installation: &vapor_core::VaporInstallation,
+) -> Result<vapor_core::DeveloperEnvironmentRepair, String> {
+    let mut environment =
+        vapor_core::DeveloperEnvironment::discover_for_installation(installation)
+            .map_err(|error| error.to_string())?;
+    environment
+        .reconcile()
+        .map_err(|error| error.to_string())
 }
 
 pub(crate) fn teardown_development_for(app_root: &Path) -> Result<(), String> {

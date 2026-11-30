@@ -3,9 +3,11 @@
 `vapor-installer` is the precompiled recovery and product-lifecycle command.
 `vapor_installer_ui` is the Installer product module hosted by Vapor-GUI; its
 legacy app-root status, player setup/repair, and teardown actions call Vapor's
-shared operations directly. Standalone version acquisition and activation are
-separate commands and controls; standalone repair and removal still need to be
-routed through a stable bootstrapper outside the versioned app directory.
+shared operations directly. The standalone setup UI also calls the shared
+signed install, update, repair, version-selection, ordinary-uninstall, and
+erase-all operations. The website bootstrap runs outside the versioned app
+directory, so it remains available for recovery after the installed app is
+removed or damaged.
 
 Vapor home is separate from the Loo-Cast Steam app. Steam does not install,
 update, or uninstall Vapor; removing Loo-Cast leaves Vapor and its data in place.
@@ -77,14 +79,16 @@ full commit SHA; submodules are initialized at the exact gitlinks recorded by
 that revision. Without an explicit workspace path, source operations use the
 canonical `~/Vapor` source home.
 
-The signed standalone product lifecycle is being integrated into this same
-Installer owner:
+The signed standalone product lifecycle has one Installer owner:
 
 ```text
 vapor-installer app install [--channel stable]
 vapor-installer app update [--channel stable]
 vapor-installer app versions
 vapor-installer app activate VERSION
+vapor-installer app repair
+vapor-installer app uninstall --confirm
+vapor-installer app erase-all [--confirm]
 ```
 
 It reads the signed Artifact manifest from the fixed Vapor HTTPS origin,
@@ -101,11 +105,16 @@ launch. Artifact exposes a signed-release history index for older published
 versions, but the UI does not yet use it for remote version selection.
 
 The website bootstrap is a standalone `vapor-setup` binary. With no arguments
-it opens the install/update GUI; `vapor-setup install [--channel stable] [--print-root]`
-performs the same signed install headlessly for managed bootstrap automation.
-It does not require Steam or another Vapor installation and is excluded from
-Steam depots. The release bundle includes it as a separate immutable asset
-whose size and SHA-256 are covered by the signed release manifest.
+it opens the full install/update/repair/version/uninstall UI;
+`vapor-setup install [--channel stable] [--print-root]` performs the same
+signed install headlessly for managed bootstrap automation. It does not
+require Steam or another Vapor installation and is excluded from Steam depots.
+The release bundle publishes it as a separate immutable asset whose size and
+SHA-256 are covered by the signed release manifest. Client CI is being extended
+to download that detached executable by its signed manifest digest and exercise
+it on a clean Windows runner with an isolated Local App Data root and no DLL
+sidecar. Until that Windows job passes for a published release, packaging and
+static import checks are not runtime proof.
 
 The standalone release archive has its own App Instance manifest. Its source
 template is `Standalone-App.vapor.toml`; the release assembler places it in the
@@ -115,9 +124,9 @@ Steam-owned root `App.vapor.toml`, which contains Loo-Cast product metadata.
 On Linux the product path is `$XDG_DATA_HOME/vapor/apps/vapor` (falling back
 to `~/.local/share/vapor/apps/vapor`); on Windows it is
 `%LOCALAPPDATA%/Vapor/apps/vapor`. Releases are stored under `releases/` and
-the active version is an atomically replaced pointer. The setup binary is
-compiled for Linux and Windows and included in locally signed `0.5.0` release
-bundles. No production release is available to install yet.
+the active version is an atomically replaced pointer. The current stable feed,
+rather than this source checkout, determines which signed setup release is
+downloadable.
 
 Erase-all is an explicit permanent-data-removal path. The standalone form
 (`vapor-installer app erase-all`) works even after the Vapor program has been
@@ -126,14 +135,13 @@ source checkout, and workspace metadata paths and performs no deletion. The
 Installer UI offers the same path with a reviewable confirmation. It preserves
 unrecognized neighboring files and leaves Steam-managed Loo-Cast installed.
 Ordinary standalone uninstall removes the program and its shell/environment
-integration while preserving source and User Data. Publishing the signed
-bundles, clean-install proof, and standalone runtime verification remain
-unfinished.
+integration while preserving source and User Data. The Windows CI smoke is a
+post-publication check: it can detect a broken release, but cannot prevent the
+stable pointer from advancing before that check runs.
 
 ## Runtime shape
 
 The versioned app still ships a precompiled `vapor-installer` adapter. The
-separate `vapor-setup` target is the website bootstrap download; it has been
-compiled and included in locally signed bundles but is not published on
-Artifact. For local development, Rust scripts expose the same app-root
-implementation when Rust is available.
+separate `vapor-setup` target is the website bootstrap download. For local
+development, Rust scripts expose the same app-root implementation when Rust
+is available.

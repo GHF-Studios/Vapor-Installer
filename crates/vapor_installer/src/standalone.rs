@@ -5,7 +5,7 @@
 //! their signed size and digest, then extracted into a new immutable version
 //! directory. The active pointer changes only after the new entrypoint exists.
 
-use crate::release::{RELEASE_ORIGIN, verify_artifact, verify_manifest, VerifiedReleaseManifest};
+use crate::release::{RELEASE_ORIGIN, VerifiedReleaseManifest, verify_artifact, verify_manifest};
 use flate2::read::GzDecoder;
 use reqwest::blocking::{Client, Response};
 use semver::Version;
@@ -26,6 +26,22 @@ const MAX_ARCHIVE_ENTRIES: usize = 100_000;
 const MAX_UNPACKED_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StandaloneMaintenanceAction {
+    Repair,
+    Uninstall,
+}
+
+impl StandaloneMaintenanceAction {
+    #[cfg(any(windows, test))]
+    fn command(self) -> &'static str {
+        match self {
+            Self::Repair => "repair",
+            Self::Uninstall => "uninstall",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct InstallReport {
     pub version: Version,
@@ -42,6 +58,7 @@ pub fn install_latest(channel: &str) -> Result<InstallReport, String> {
 }
 
 pub fn repair_latest() -> Result<InstallReport, String> {
+    ensure_maintenance_is_outside_release()?;
     install_latest_inner("stable", true)
 }
 
@@ -49,8 +66,9 @@ fn install_latest_inner(channel: &str, force_repair: bool) -> Result<InstallRepo
     if !safe_segment(channel) {
         return Err("release channel must be a safe ASCII path segment".to_owned());
     }
-    let platform = current_platform_id()
-        .ok_or_else(|| "standalone Vapor is not released for this OS and architecture".to_owned())?;
+    let platform = current_platform_id().ok_or_else(|| {
+        "standalone Vapor is not released for this OS and architecture".to_owned()
+    })?;
     let layout = StandaloneProductLayout::discover()
         .ok_or_else(|| "could not determine Vapor's canonical user-data location".to_owned())?;
     ensure_product_root(&layout)?;
@@ -75,9 +93,7 @@ fn install_latest_inner(channel: &str, force_repair: bool) -> Result<InstallRepo
     )
     .map_err(|error| format!("release manifest was rejected: {error}"))?;
 
-    let previous_version = layout
-        .active_version()
-        .map_err(|error| error.to_string())?;
+    let previous_version = layout.active_version().map_err(|error| error.to_string())?;
     let release_root = layout
         .release_root(&manifest.version.to_string())
         .map_err(|error| error.to_string())?;
@@ -120,8 +136,9 @@ fn install_latest_inner(channel: &str, force_repair: bool) -> Result<InstallRepo
     let archive_path = scratch.path().join("release.tar.gz");
     download_artifact(&client, &manifest, &archive_path)?;
     let payload_path = scratch.path().join("payload");
-    fs::create_dir(&payload_path)
-        .map_err(|error| format!("could not create release extraction staging directory: {error}"))?;
+    fs::create_dir(&payload_path).map_err(|error| {
+        format!("could not create release extraction staging directory: {error}")
+    })?;
     extract_release(&archive_path, &payload_path)?;
 
     validate_release_payload(&payload_path)?;
@@ -141,14 +158,18 @@ fn install_latest_inner(channel: &str, force_repair: bool) -> Result<InstallRepo
             }
             Ok(_) => {
                 let previous = vapor_core::VaporInstallation::from_explicit_root(previous_root)
-                    .map_err(|error| format!("could not inspect previous Vapor release state: {error}"))?;
-                previous
-                    .ensure_state_root()
-                    .map_err(|error| format!("could not preserve previous Vapor release state: {error}"))?;
+                    .map_err(|error| {
+                        format!("could not inspect previous Vapor release state: {error}")
+                    })?;
+                previous.ensure_state_root().map_err(|error| {
+                    format!("could not preserve previous Vapor release state: {error}")
+                })?;
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => {
-                return Err(format!("could not inspect previous Vapor release path: {error}"));
+                return Err(format!(
+                    "could not inspect previous Vapor release path: {error}"
+                ));
             }
         }
     }
@@ -163,7 +184,9 @@ fn install_latest_inner(channel: &str, force_repair: bool) -> Result<InstallRepo
             NEXT_STAGE.fetch_add(1, Ordering::Relaxed)
         ));
         fs::rename(&release_root, &backup).map_err(|error| {
-            format!("could not stage the current release for repair; close Vapor and retry: {error}")
+            format!(
+                "could not stage the current release for repair; close Vapor and retry: {error}"
+            )
         })?;
         Some(backup)
     } else {
@@ -180,11 +203,16 @@ fn install_latest_inner(channel: &str, force_repair: bool) -> Result<InstallRepo
         if let Some(backup) = &backup {
             let _ = fs::rename(backup, &release_root);
         }
-        return Err(format!("could not activate the repaired release; the prior release was restored when possible: {error}"));
+        return Err(format!(
+            "could not activate the repaired release; the prior release was restored when possible: {error}"
+        ));
     }
     if let Some(backup) = backup {
         fs::remove_dir_all(&backup).map_err(|error| {
-            format!("release was repaired, but the old backup remains at {}: {error}", backup.display())
+            format!(
+                "release was repaired, but the old backup remains at {}: {error}",
+                backup.display()
+            )
         })?;
     }
 
@@ -201,6 +229,7 @@ fn install_latest_inner(channel: &str, force_repair: bool) -> Result<InstallRepo
 /// Remove the installed program versions while preserving Vapor User Data,
 /// configuration, caches, logs, saves, and authored source checkouts.
 pub fn uninstall_app() -> Result<Vec<PathBuf>, String> {
+    ensure_maintenance_is_outside_release()?;
     let layout = StandaloneProductLayout::discover()
         .ok_or_else(|| "could not determine Vapor's canonical user-data location".to_owned())?;
     let _ = layout.active_version().map_err(|error| error.to_string())?;
@@ -211,25 +240,42 @@ pub fn uninstall_app() -> Result<Vec<PathBuf>, String> {
                 .map_err(|error| error.to_string())?;
             return Ok(Vec::new());
         }
-        Err(error) => return Err(format!("could not inspect the Vapor app directory: {error}")),
+        Err(error) => {
+            return Err(format!(
+                "could not inspect the Vapor app directory: {error}"
+            ));
+        }
         Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
-            return Err(format!("refusing to remove unsafe Vapor app path: {}", root.display()));
+            return Err(format!(
+                "refusing to remove unsafe Vapor app path: {}",
+                root.display()
+            ));
         }
         Ok(_) => {}
     }
     let releases = layout.releases_root();
     let remove_releases = match fs::symlink_metadata(&releases) {
         Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
-            return Err(format!("refusing to remove unsafe release path: {}", releases.display()));
+            return Err(format!(
+                "refusing to remove unsafe release path: {}",
+                releases.display()
+            ));
         }
         Ok(_) => true,
         Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-        Err(error) => return Err(format!("could not inspect installed Vapor releases: {error}")),
+        Err(error) => {
+            return Err(format!(
+                "could not inspect installed Vapor releases: {error}"
+            ));
+        }
     };
     let pointer = layout.active_version_path();
     let remove_pointer = match fs::symlink_metadata(&pointer) {
         Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
-            return Err(format!("refusing to remove unsafe active-version pointer: {}", pointer.display()));
+            return Err(format!(
+                "refusing to remove unsafe active-version pointer: {}",
+                pointer.display()
+            ));
         }
         Ok(_) => true,
         Err(error) if error.kind() == io::ErrorKind::NotFound => false,
@@ -238,7 +284,10 @@ pub fn uninstall_app() -> Result<Vec<PathBuf>, String> {
     let staging = layout.root().join("staging");
     match fs::symlink_metadata(&staging) {
         Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
-            return Err(format!("refusing to remove unsafe Vapor staging path: {}", staging.display()));
+            return Err(format!(
+                "refusing to remove unsafe Vapor staging path: {}",
+                staging.display()
+            ));
         }
         Ok(_) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -255,11 +304,13 @@ pub fn uninstall_app() -> Result<Vec<PathBuf>, String> {
             let release = layout
                 .release_root(&version)
                 .map_err(|error| error.to_string())?;
-            let installation = vapor_core::VaporInstallation::from_explicit_root(release)
-                .map_err(|error| format!("could not inspect Vapor release before removal: {error}"))?;
-            installation
-                .ensure_state_root()
-                .map_err(|error| format!("could not preserve Vapor state before removal: {error}"))?;
+            let installation =
+                vapor_core::VaporInstallation::from_explicit_root(release).map_err(|error| {
+                    format!("could not inspect Vapor release before removal: {error}")
+                })?;
+            installation.ensure_state_root().map_err(|error| {
+                format!("could not preserve Vapor state before removal: {error}")
+            })?;
         }
     }
     vapor_core::remove_standalone_machine_integration()
@@ -274,19 +325,355 @@ pub fn uninstall_app() -> Result<Vec<PathBuf>, String> {
     }
     remove_empty_staging_directory(&staging)?;
     let mut preserved = Vec::new();
-    for entry in fs::read_dir(root).map_err(|error| format!("could not inspect Vapor app directory: {error}"))? {
-        preserved.push(entry.map_err(|error| format!("could not inspect Vapor app entry: {error}"))?.path());
+    for entry in fs::read_dir(root)
+        .map_err(|error| format!("could not inspect Vapor app directory: {error}"))?
+    {
+        preserved.push(
+            entry
+                .map_err(|error| format!("could not inspect Vapor app entry: {error}"))?
+                .path(),
+        );
     }
     if preserved.is_empty() {
-        fs::remove_dir(root).map_err(|error| format!("could not remove empty Vapor app directory: {error}"))?;
+        fs::remove_dir(root)
+            .map_err(|error| format!("could not remove empty Vapor app directory: {error}"))?;
     }
     Ok(preserved)
+}
+
+/// Arrange for standalone repair or removal to run after the current
+/// versioned release process exits. Windows keeps loaded executable files
+/// locked, so mutating a release from one of its own processes is not safe.
+/// The copied helper lives in a unique temporary directory and reuses the
+/// existing signed repair and state-preserving uninstall implementations.
+pub fn schedule_maintenance_handoff(
+    action: StandaloneMaintenanceAction,
+) -> Result<Option<PathBuf>, String> {
+    #[cfg(windows)]
+    {
+        schedule_windows_maintenance_handoff(action)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = action;
+        Ok(None)
+    }
+}
+
+fn ensure_maintenance_is_outside_release() -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let layout = StandaloneProductLayout::discover()
+            .ok_or_else(|| "could not determine Vapor's canonical user-data location".to_owned())?;
+        let executable = std::env::current_exe()
+            .map_err(|error| format!("could not identify the running Vapor executable: {error}"))?;
+        if managed_release_bin_for_executable(&layout.releases_root(), &executable)?.is_some() {
+            return Err(
+                "Vapor repair and removal must run from outside the installed release; use the detached setup handoff".to_owned(),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn schedule_windows_maintenance_handoff(
+    action: StandaloneMaintenanceAction,
+) -> Result<Option<PathBuf>, String> {
+    use std::os::windows::process::CommandExt;
+
+    let user_data_root = vapor_product_layout::user_data_root()
+        .ok_or_else(|| "could not determine Vapor's canonical user-data location".to_owned())?;
+    let layout = StandaloneProductLayout::from_user_data_root(user_data_root.clone());
+    let _ = layout.active_version().map_err(|error| error.to_string())?;
+    let executable = std::env::current_exe()
+        .map_err(|error| format!("could not identify the running Vapor executable: {error}"))?;
+    let Some(bin_directory) =
+        managed_release_bin_for_executable(&layout.releases_root(), &executable)?
+    else {
+        return Ok(None);
+    };
+    let payload = maintenance_helper_payload(&bin_directory)?;
+    assert_helper_payload_is_safe(&payload, &bin_directory)?;
+    let logs = user_data_root.join("logs");
+    let user_data_metadata = fs::symlink_metadata(&user_data_root)
+        .map_err(|error| format!("could not inspect Vapor User Data: {error}"))?;
+    if user_data_metadata.file_type().is_symlink() || !user_data_metadata.is_dir() {
+        return Err("Vapor User Data is not a real directory".to_owned());
+    }
+    create_managed_directory(&logs, "Vapor maintenance logs")?;
+    let handoff_root = user_data_root.join("tmp");
+    create_managed_directory(&handoff_root, "Vapor maintenance staging")?;
+
+    let (stage, log_path) = create_maintenance_handoff_directory(&handoff_root, &logs)?;
+    let result = (|| {
+        for source in payload {
+            let destination = stage.join(source.file_name().expect("validated helper filename"));
+            fs::copy(&source, &destination).map_err(|error| {
+                format!("could not stage the Vapor maintenance helper: {error}")
+            })?;
+        }
+        let helper = stage.join(format!("vapor-setup{}", std::env::consts::EXE_SUFFIX));
+        let ready = stage.join("worker-ready");
+        let script_path = stage.join("wait-and-run.ps1");
+        let script = windows_maintenance_script(
+            std::process::id(),
+            &helper,
+            action,
+            &ready,
+            &stage,
+            &log_path,
+            &user_data_root,
+        );
+        fs::write(&script_path, script)
+            .map_err(|error| format!("could not stage the maintenance handoff: {error}"))?;
+
+        let mut child = std::process::Command::new("powershell.exe");
+        child
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-WindowStyle",
+                "Hidden",
+                "-File",
+            ])
+            .arg(&script_path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(0x0800_0000);
+        let mut child = child.spawn().map_err(|error| {
+            format!("could not start the detached maintenance handoff: {error}")
+        })?;
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            if ready.is_file() {
+                return Ok(Some(log_path.clone()));
+            }
+            if let Some(status) = child
+                .try_wait()
+                .map_err(|error| format!("could not verify maintenance handoff startup: {error}"))?
+            {
+                return Err(format!(
+                    "detached maintenance handoff exited before it acquired the parent process handle (status {status})"
+                ));
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(
+                    "detached maintenance handoff did not become ready within 15 seconds"
+                        .to_owned(),
+                );
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    })();
+
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&stage);
+    }
+    result
+}
+
+#[cfg(windows)]
+fn create_maintenance_handoff_directory(
+    temp_root: &Path,
+    logs: &Path,
+) -> Result<(PathBuf, PathBuf), String> {
+    for _ in 0..32 {
+        let sequence = NEXT_STAGE.fetch_add(1, Ordering::Relaxed);
+        let stem = format!("vapor-maintenance-{}-{sequence}", std::process::id());
+        let stage = temp_root.join(&stem);
+        match fs::create_dir(&stage) {
+            Ok(()) => {
+                let log_path = logs.join(format!("{stem}.log"));
+                match OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&log_path)
+                {
+                    Ok(_) => return Ok((stage, log_path)),
+                    Err(error) => {
+                        let _ = fs::remove_dir(&stage);
+                        return Err(format!(
+                            "could not create the maintenance result log: {error}"
+                        ));
+                    }
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(format!(
+                    "could not create the maintenance staging directory: {error}"
+                ));
+            }
+        }
+    }
+    Err("could not allocate a unique maintenance staging directory".to_owned())
+}
+
+#[cfg(any(windows, test))]
+fn windows_maintenance_script(
+    parent_pid: u32,
+    helper: &Path,
+    action: StandaloneMaintenanceAction,
+    ready: &Path,
+    stage: &Path,
+    log: &Path,
+    user_data_root: &Path,
+) -> String {
+    format!(
+        r#"$ErrorActionPreference = 'Stop'
+$parentId = {parent_pid}
+$helper = {helper}
+$operation = {operation}
+$ready = {ready}
+$stage = {stage}
+$log = {log}
+$exitCode = 1
+try {{
+    $parent = [Diagnostics.Process]::GetProcessById($parentId)
+    [IO.File]::WriteAllText($ready, 'ready')
+    $parent.WaitForExit()
+    Set-Location -LiteralPath $stage
+    $env:VAPOR_HOME = $null
+    $env:VAPOR_USER_DATA_ROOT = {user_data_root}
+    $arguments = @($operation, '--handoff-worker')
+    if ($operation -eq 'uninstall') {{ $arguments += '--confirm' }}
+    & $helper @arguments 2>&1 | ForEach-Object {{
+        [IO.File]::AppendAllText($log, "$_`r`n", [Text.UTF8Encoding]::new($false))
+    }}
+    $exitCode = $LASTEXITCODE
+    [IO.File]::AppendAllText($log, "`r`nVapor maintenance worker exit code: $exitCode")
+}} catch {{
+    [IO.File]::AppendAllText($log, "Vapor maintenance handoff failed: $($_.Exception.Message)", [Text.UTF8Encoding]::new($false))
+    $exitCode = 1
+}} finally {{
+    Set-Location -LiteralPath (Split-Path -Parent $stage)
+    Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+}}
+exit $exitCode
+"#,
+        helper = powershell_literal(&helper.to_string_lossy()),
+        operation = powershell_literal(action.command()),
+        ready = powershell_literal(&ready.to_string_lossy()),
+        stage = powershell_literal(&stage.to_string_lossy()),
+        log = powershell_literal(&log.to_string_lossy()),
+        user_data_root = powershell_literal(&user_data_root.to_string_lossy()),
+    )
+}
+
+#[cfg(any(windows, test))]
+fn powershell_literal(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+#[cfg(any(windows, test))]
+fn managed_release_bin_for_executable(
+    releases_root: &Path,
+    executable: &Path,
+) -> Result<Option<PathBuf>, String> {
+    let releases_root = match fs::canonicalize(releases_root) {
+        Ok(path) => path,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(format!(
+                "could not resolve Vapor releases directory: {error}"
+            ));
+        }
+    };
+    let executable = match fs::canonicalize(executable) {
+        Ok(path) => path,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(format!(
+                "could not resolve the running Vapor executable: {error}"
+            ));
+        }
+    };
+    let Ok(relative) = executable.strip_prefix(&releases_root) else {
+        return Ok(None);
+    };
+    let components = relative.components().collect::<Vec<_>>();
+    if components.len() != 4
+        || !safe_segment(&components[0].as_os_str().to_string_lossy())
+        || components[1].as_os_str() != "bin"
+        || components[2].as_os_str().is_empty()
+        || !executable.is_file()
+    {
+        return Ok(None);
+    }
+    Ok(executable.parent().map(Path::to_path_buf))
+}
+
+#[cfg(windows)]
+fn maintenance_helper_payload(bin_directory: &Path) -> Result<Vec<PathBuf>, String> {
+    let setup = bin_directory.join(format!("vapor-setup{}", std::env::consts::EXE_SUFFIX));
+    let mut payload = vec![setup];
+    for entry in fs::read_dir(bin_directory)
+        .map_err(|error| format!("could not inspect the installed helper directory: {error}"))?
+    {
+        let entry = entry
+            .map_err(|error| format!("could not inspect an installed helper file: {error}"))?;
+        if !entry
+            .file_name()
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .ends_with(".dll")
+        {
+            continue;
+        }
+        payload.push(entry.path());
+    }
+    payload.sort();
+    for path in &payload {
+        let metadata = fs::symlink_metadata(path)
+            .map_err(|error| format!("required maintenance helper file is missing: {error}"))?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err(format!(
+                "maintenance helper payload is not a regular file: {}",
+                path.display()
+            ));
+        }
+    }
+    let setup_name = format!("vapor-setup{}", std::env::consts::EXE_SUFFIX);
+    if !payload.iter().any(|path| {
+        path.file_name()
+            .is_some_and(|name| name.to_string_lossy() == setup_name)
+    }) {
+        return Err("the installed release has no standalone vapor-setup helper".to_owned());
+    }
+    Ok(payload)
+}
+
+#[cfg(windows)]
+fn assert_helper_payload_is_safe(payload: &[PathBuf], bin_directory: &Path) -> Result<(), String> {
+    let bin_directory = fs::canonicalize(bin_directory)
+        .map_err(|error| format!("could not resolve the installed helper directory: {error}"))?;
+    for source in payload {
+        let canonical = fs::canonicalize(source)
+            .map_err(|error| format!("could not resolve maintenance helper file: {error}"))?;
+        if !canonical.starts_with(&bin_directory) {
+            return Err(format!(
+                "maintenance helper escaped the installed release: {}",
+                source.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub fn installed_versions() -> Result<Vec<String>, String> {
     let layout = StandaloneProductLayout::discover()
         .ok_or_else(|| "could not determine Vapor's canonical user-data location".to_owned())?;
-    layout.installed_versions().map_err(|error| error.to_string())
+    layout
+        .installed_versions()
+        .map_err(|error| error.to_string())
 }
 
 pub fn active_version() -> Result<Option<String>, String> {
@@ -306,7 +693,9 @@ pub fn active_entrypoint() -> Result<PathBuf, String> {
         .entrypoint_path(&version)
         .map_err(|error| error.to_string())?;
     if !entrypoint.is_file() {
-        return Err(format!("Vapor {version} is incomplete; its entrypoint is missing."));
+        return Err(format!(
+            "Vapor {version} is incomplete; its entrypoint is missing."
+        ));
     }
     Ok(entrypoint)
 }
@@ -318,7 +707,9 @@ pub fn activate_installed_version(version: &str) -> Result<PathBuf, String> {
         .entrypoint_path(version)
         .map_err(|error| error.to_string())?;
     if !entrypoint.is_file() {
-        return Err(format!("Vapor release {version} is not installed on this device"));
+        return Err(format!(
+            "Vapor release {version} is not installed on this device"
+        ));
     }
     layout
         .activate_version(version)
@@ -328,8 +719,13 @@ pub fn activate_installed_version(version: &str) -> Result<PathBuf, String> {
 
 fn get_bounded(client: &Client, url: &str, limit: u64) -> Result<Vec<u8>, String> {
     let mut response = successful_response(client.get(url).send(), url)?;
-    if response.content_length().is_some_and(|length| length > limit) {
-        return Err(format!("Artifact response exceeded the {limit}-byte metadata limit"));
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit)
+    {
+        return Err(format!(
+            "Artifact response exceeded the {limit}-byte metadata limit"
+        ));
     }
     let mut bytes = Vec::new();
     response
@@ -338,7 +734,9 @@ fn get_bounded(client: &Client, url: &str, limit: u64) -> Result<Vec<u8>, String
         .read_to_end(&mut bytes)
         .map_err(|error| format!("could not read Artifact metadata: {error}"))?;
     if bytes.len() as u64 > limit {
-        return Err(format!("Artifact response exceeded the {limit}-byte metadata limit"));
+        return Err(format!(
+            "Artifact response exceeded the {limit}-byte metadata limit"
+        ));
     }
     Ok(bytes)
 }
@@ -387,9 +785,13 @@ fn successful_response(
     response: Result<Response, reqwest::Error>,
     url: &str,
 ) -> Result<Response, String> {
-    let response = response.map_err(|error| format!("could not contact Artifact at {url}: {error}"))?;
+    let response =
+        response.map_err(|error| format!("could not contact Artifact at {url}: {error}"))?;
     if !response.status().is_success() {
-        return Err(format!("Artifact returned HTTP {} for {url}", response.status()));
+        return Err(format!(
+            "Artifact returned HTTP {} for {url}",
+            response.status()
+        ));
     }
     Ok(response)
 }
@@ -407,14 +809,17 @@ fn extract_release(archive_path: &Path, destination: &Path) -> Result<(), String
     let mut unpacked = 0_u64;
     let mut has_file = false;
     for entry in entries {
-        let mut entry = entry.map_err(|error| format!("could not read release archive entry: {error}"))?;
+        let mut entry =
+            entry.map_err(|error| format!("could not read release archive entry: {error}"))?;
         count += 1;
         if count > MAX_ARCHIVE_ENTRIES {
             return Err("release archive contains too many entries".to_owned());
         }
         let entry_type = entry.header().entry_type();
         if entry_type != EntryType::Regular && entry_type != EntryType::Directory {
-            return Err("release archive contains a link or unsupported filesystem entry".to_owned());
+            return Err(
+                "release archive contains a link or unsupported filesystem entry".to_owned(),
+            );
         }
         let path = entry
             .path()
@@ -429,7 +834,10 @@ fn extract_release(archive_path: &Path, destination: &Path) -> Result<(), String
             return Err("release archive contains duplicate or case-colliding paths".to_owned());
         }
         if contains_game_payload(&relative) {
-            return Err("release archive contains game files outside the Vapor application boundary".to_owned());
+            return Err(
+                "release archive contains game files outside the Vapor application boundary"
+                    .to_owned(),
+            );
         }
         let size = entry
             .header()
@@ -446,7 +854,9 @@ fn extract_release(archive_path: &Path, destination: &Path) -> Result<(), String
             .unpack_in(destination)
             .map_err(|error| format!("could not extract a verified release entry: {error}"))?;
         if !unpacked_safely {
-            return Err("release archive contains a path that escapes its staging directory".to_owned());
+            return Err(
+                "release archive contains a path that escapes its staging directory".to_owned(),
+            );
         }
     }
     if count == 0 || !has_file {
@@ -492,7 +902,9 @@ fn validate_release_payload(root: &Path) -> Result<(), String> {
         .and_then(toml::Value::as_table)
         .ok_or_else(|| "standalone App.vapor.toml does not declare [root]".to_owned())?;
     if root_manifest.get("name").and_then(toml::Value::as_str) != Some("vapor-client")
-        || root_manifest.get("organization").and_then(toml::Value::as_str)
+        || root_manifest
+            .get("organization")
+            .and_then(toml::Value::as_str)
             != Some("ghf-studios")
         || root_manifest.contains_key("steam")
         || manifest.get("content").is_some()
@@ -545,9 +957,9 @@ fn contains_game_payload(path: &Path) -> bool {
             "madmax" | "mad max" | "madmaxmodding" | "steamapps"
         )
     }) || (components.first().is_some_and(|part| part == "content")
-        && components.get(1).is_some_and(|part| {
-            matches!(part.as_str(), "default" | "installed" | "packages")
-        }))
+        && components
+            .get(1)
+            .is_some_and(|part| matches!(part.as_str(), "default" | "installed" | "packages")))
         || matches!(
             path.file_name()
                 .unwrap_or_default()
@@ -567,13 +979,22 @@ fn ensure_product_root(layout: &StandaloneProductLayout) -> Result<(), String> {
         .parent()
         .ok_or_else(|| "Vapor User Data path has no parent".to_owned())?;
     fs::create_dir_all(user_data_root).map_err(|error| {
-        format!("could not create Vapor User Data directory {}: {error}", user_data_root.display())
+        format!(
+            "could not create Vapor User Data directory {}: {error}",
+            user_data_root.display()
+        )
     })?;
     let metadata = fs::symlink_metadata(user_data_root).map_err(|error| {
-        format!("could not inspect Vapor User Data directory {}: {error}", user_data_root.display())
+        format!(
+            "could not inspect Vapor User Data directory {}: {error}",
+            user_data_root.display()
+        )
     })?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err(format!("Vapor User Data path is not a real directory: {}", user_data_root.display()));
+        return Err(format!(
+            "Vapor User Data path is not a real directory: {}",
+            user_data_root.display()
+        ));
     }
     create_managed_directory(parent, "Vapor apps")?;
     create_managed_directory(root, "Vapor product root")
@@ -587,18 +1008,31 @@ fn create_managed_directory(path: &Path, label: &str) -> Result<(), String> {
         )),
         Ok(_) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            fs::create_dir(path).or_else(|error| {
-                if error.kind() == io::ErrorKind::AlreadyExists {
-                    Ok(())
-                } else {
-                    Err(error)
-                }
-            }).map_err(|error| format!("could not create {label} directory {}: {error}", path.display()))?;
+            fs::create_dir(path)
+                .or_else(|error| {
+                    if error.kind() == io::ErrorKind::AlreadyExists {
+                        Ok(())
+                    } else {
+                        Err(error)
+                    }
+                })
+                .map_err(|error| {
+                    format!(
+                        "could not create {label} directory {}: {error}",
+                        path.display()
+                    )
+                })?;
             let metadata = fs::symlink_metadata(path).map_err(|error| {
-                format!("could not inspect {label} directory {}: {error}", path.display())
+                format!(
+                    "could not inspect {label} directory {}: {error}",
+                    path.display()
+                )
             })?;
             if metadata.file_type().is_symlink() || !metadata.is_dir() {
-                Err(format!("{label} path is not a real directory: {}", path.display()))
+                Err(format!(
+                    "{label} path is not a real directory: {}",
+                    path.display()
+                ))
             } else {
                 Ok(())
             }
@@ -615,11 +1049,18 @@ fn create_managed_directory(path: &Path, label: &str) -> Result<(), String> {
 fn remove_empty_staging_directory(path: &Path) -> Result<(), String> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
-            return Err(format!("Vapor staging path is not a real directory: {}", path.display()));
+            return Err(format!(
+                "Vapor staging path is not a real directory: {}",
+                path.display()
+            ));
         }
         Ok(_) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(format!("could not inspect Vapor staging directory: {error}")),
+        Err(error) => {
+            return Err(format!(
+                "could not inspect Vapor staging directory: {error}"
+            ));
+        }
     }
 
     let mut entries = fs::read_dir(path)
@@ -638,7 +1079,9 @@ fn remove_empty_staging_directory(path: &Path) -> Result<(), String> {
                     if entries.next().is_some() {
                         Ok(())
                     } else {
-                        Err(format!("could not remove empty Vapor staging directory: {error}"))
+                        Err(format!(
+                            "could not remove empty Vapor staging directory: {error}"
+                        ))
                     }
                 }
                 Err(inspect) if inspect.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -676,13 +1119,20 @@ impl StageDirectory {
         let parent = layout.root().join("staging");
         match fs::symlink_metadata(&parent) {
             Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
-                return Err(format!("Vapor staging path is not a real directory: {}", parent.display()));
+                return Err(format!(
+                    "Vapor staging path is not a real directory: {}",
+                    parent.display()
+                ));
             }
             Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 create_managed_directory(&parent, "Vapor staging")?;
             }
-            Err(error) => return Err(format!("could not inspect Vapor staging directory: {error}")),
+            Err(error) => {
+                return Err(format!(
+                    "could not inspect Vapor staging directory: {error}"
+                ));
+            }
         }
         for _ in 0..32 {
             let sequence = NEXT_STAGE.fetch_add(1, Ordering::Relaxed);
@@ -690,7 +1140,11 @@ impl StageDirectory {
             match fs::create_dir(&path) {
                 Ok(()) => return Ok(Self { path }),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(format!("could not create release staging directory: {error}")),
+                Err(error) => {
+                    return Err(format!(
+                        "could not create release staging directory: {error}"
+                    ));
+                }
             }
         }
         Err("could not allocate a unique release staging directory".to_owned())
@@ -708,4 +1162,76 @@ impl Drop for StageDirectory {
             let _ = remove_empty_staging_directory(parent);
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        StandaloneMaintenanceAction, managed_release_bin_for_executable, powershell_literal,
+        windows_maintenance_script,
+    };
+    use std::fs;
+    use std::path::Path;
+
+    #[test]
+    fn identifies_only_executables_inside_a_managed_release() {
+        let root = std::env::temp_dir().join(format!(
+            "vapor-release-owner-test-{}-{}",
+            std::process::id(),
+            NEXT_TEST_ROOT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let releases = root.join("apps/vapor/releases");
+        let bin = releases.join("0.5.0-pre-alpha-0.1.2/bin/x86_64-test");
+        let executable = bin.join(format!("vapor-installer{}", std::env::consts::EXE_SUFFIX));
+        fs::create_dir_all(&bin).expect("create managed release fixture");
+        fs::write(&executable, b"fixture").expect("write executable fixture");
+
+        let managed = managed_release_bin_for_executable(&releases, &executable)
+            .expect("inspect executable")
+            .expect("recognize managed release");
+        assert_eq!(managed, fs::canonicalize(&bin).expect("canonicalize bin"));
+
+        let external = root.join(format!("vapor-setup{}", std::env::consts::EXE_SUFFIX));
+        fs::write(&external, b"fixture").expect("write external executable fixture");
+        assert!(
+            managed_release_bin_for_executable(&releases, &external)
+                .expect("inspect external executable")
+                .is_none()
+        );
+
+        fs::remove_dir_all(root).expect("remove fixture");
+    }
+
+    #[test]
+    fn detached_windows_worker_waits_for_the_parent_and_uses_persistent_roots() {
+        let script = windows_maintenance_script(
+            42,
+            Path::new("C:\\Temp\\vapor\\vapor-setup.exe"),
+            StandaloneMaintenanceAction::Uninstall,
+            Path::new("C:\\Temp\\vapor\\worker-ready"),
+            Path::new("C:\\Temp\\vapor"),
+            Path::new("C:\\Users\\test\\Vapor\\logs\\maintenance.log"),
+            Path::new("C:\\Users\\test\\Vapor"),
+        );
+
+        assert!(script.contains("[Diagnostics.Process]::GetProcessById($parentId)"));
+        assert!(script.contains("$parent.WaitForExit()"));
+        assert!(script.contains("$arguments = @($operation, '--handoff-worker')"));
+        assert!(script.contains("$arguments += '--confirm'"));
+        assert!(script.contains("$env:VAPOR_HOME = $null"));
+        assert!(script.contains("$env:VAPOR_USER_DATA_ROOT = 'C:\\Users\\test\\Vapor'"));
+        assert!(script.contains("[Text.UTF8Encoding]::new($false)"));
+        assert!(script.contains("Remove-Item -LiteralPath $stage"));
+    }
+
+    #[test]
+    fn powershell_path_literals_escape_single_quotes() {
+        assert_eq!(
+            powershell_literal("C:\\Users\\Leslie's Vapor"),
+            "'C:\\Users\\Leslie''s Vapor'"
+        );
+    }
+
+    static NEXT_TEST_ROOT: AtomicU64 = AtomicU64::new(0);
+    use std::sync::atomic::{AtomicU64, Ordering};
 }

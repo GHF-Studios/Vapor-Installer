@@ -30,6 +30,7 @@ pub struct InstallerApp {
 struct InstallerTaskResult {
     message: String,
     role: Option<InstallationRoleSnapshot>,
+    close_after_handoff: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -82,7 +83,8 @@ impl InstallerApp {
         Self {
             installation: None,
             page: InstallerPage::Overview,
-            status: "Install Vapor independently of Steam, or open the existing installation.".to_owned(),
+            status: "Install Vapor independently of Steam, or open the existing installation."
+                .to_owned(),
             receiver: None,
             progress_receiver: None,
             confirm_uninstall: false,
@@ -159,7 +161,11 @@ impl InstallerApp {
                 })
                 .map_err(|error| error.to_string()),
             }
-            .map(|message| InstallerTaskResult { message, role: None });
+            .map(|message| InstallerTaskResult {
+                message,
+                role: None,
+                close_after_handoff: false,
+            });
             let _ = sender.send(result);
         });
     }
@@ -177,6 +183,7 @@ impl InstallerApp {
                         report.release_root.display()
                     ),
                     role: None,
+                    close_after_handoff: false,
                 }
             });
             let _ = sender.send(result);
@@ -188,12 +195,15 @@ impl InstallerApp {
         self.receiver = Some(receiver);
         self.status = format!("Selecting Vapor {version} for the next launch…");
         thread::spawn(move || {
-            let result = vapor_installer::standalone::activate_installed_version(&version)
-                .map(|_| InstallerTaskResult {
-                    message: format!(
-                        "Vapor {version} is selected and will open on the next launch."
-                    ),
-                    role: None,
+            let result =
+                vapor_installer::standalone::activate_installed_version(&version).map(|_| {
+                    InstallerTaskResult {
+                        message: format!(
+                            "Vapor {version} is selected and will open on the next launch."
+                        ),
+                        role: None,
+                        close_after_handoff: false,
+                    }
                 });
             let _ = sender.send(result);
         });
@@ -204,10 +214,26 @@ impl InstallerApp {
         self.receiver = Some(receiver);
         self.status = "Downloading and verifying the signed stable release for repair…".to_owned();
         thread::spawn(move || {
-            let result = vapor_installer::standalone::repair_latest().map(|report| InstallerTaskResult {
-                message: format!("Vapor {} was repaired and activated.", report.version),
-                role: None,
-            });
+            let result = match vapor_installer::standalone::schedule_maintenance_handoff(
+                vapor_installer::standalone::StandaloneMaintenanceAction::Repair,
+            ) {
+                Ok(Some(log)) => Ok(InstallerTaskResult {
+                    message: format!(
+                        "Repair was handed off. Vapor will close and finish the repair; result log: {}",
+                        log.display()
+                    ),
+                    role: None,
+                    close_after_handoff: true,
+                }),
+                Ok(None) => {
+                    vapor_installer::standalone::repair_latest().map(|report| InstallerTaskResult {
+                        message: format!("Vapor {} was repaired and activated.", report.version),
+                        role: None,
+                        close_after_handoff: false,
+                    })
+                }
+                Err(error) => Err(error),
+            };
             let _ = sender.send(result);
         });
     }
@@ -217,13 +243,23 @@ impl InstallerApp {
         self.receiver = Some(receiver);
         self.status = "Removing installed Vapor program versions…".to_owned();
         thread::spawn(move || {
-            let result = vapor_installer::standalone::uninstall_app().map(|preserved| {
-                let mut message = "Vapor program versions and their shell integration were removed. User data and source were preserved.".to_owned();
-                for path in preserved {
-                    message.push_str(&format!("\nPreserved unrecognized entry: {}", path.display()));
-                }
-                InstallerTaskResult { message, role: None }
-            });
+            let result = match vapor_installer::standalone::schedule_maintenance_handoff(
+                vapor_installer::standalone::StandaloneMaintenanceAction::Uninstall,
+            ) {
+                Ok(Some(log)) => Ok(InstallerTaskResult {
+                    message: format!("Removal was handed off. Vapor will close and finish removing its program files; result log: {}", log.display()),
+                    role: None,
+                    close_after_handoff: true,
+                }),
+                Ok(None) => vapor_installer::standalone::uninstall_app().map(|preserved| {
+                    let mut message = "Vapor program versions and their shell integration were removed. User data and source were preserved.".to_owned();
+                    for path in preserved {
+                        message.push_str(&format!("\nPreserved unrecognized entry: {}", path.display()));
+                    }
+                    InstallerTaskResult { message, role: None, close_after_handoff: false }
+                }),
+                Err(error) => Err(error),
+            };
             let _ = sender.send(result);
         });
     }
@@ -259,6 +295,7 @@ impl InstallerApp {
                         }
                     ),
                     role: None,
+                    close_after_handoff: false,
                 }
             }).map_err(|error| error.to_string());
             let _ = sender.send(result);
@@ -775,6 +812,7 @@ fn task_result(response: &ClientResponse) -> InstallerTaskResult {
     InstallerTaskResult {
         message,
         role: Some(role),
+        close_after_handoff: false,
     }
 }
 
@@ -849,6 +887,9 @@ impl eframe::App for InstallerApp {
                         self.role = role;
                     }
                     self.status = result.message;
+                    if result.close_after_handoff {
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
                     if self.installation.is_none() {
                         self.installation = vapor_core::VaporInstallation::default_home_root()
                             .ok()

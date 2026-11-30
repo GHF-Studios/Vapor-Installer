@@ -96,7 +96,7 @@ pub fn help_text() -> String {
         "",
         "Runtime shape",
         "  `app` manages independently versioned Vapor releases in canonical Vapor User Data and does not require a Steam app root or developer tools.",
-        "  Legacy app-instance setup and IDE workflow commands call the shared Vapor tool implementation in-process.",
+        "  `dev-env install` and `toolchain install` reconcile the same Core-owned Developer capabilities; the Player receipt remains a separate setup step.",
     ]
     .join("\n")
 }
@@ -111,10 +111,10 @@ fn run_role(args: Vec<String>) -> Result<(), String> {
             if args.next().is_some() {
                 return Err("role status takes no arguments".to_owned());
             }
-            let installation = vapor_core::VaporInstallation::discover()
-                .map_err(|error| error.to_string())?;
-            let status = vapor_core::role_status(&installation)
-                .map_err(|error| error.to_string())?;
+            let installation =
+                vapor_core::VaporInstallation::discover().map_err(|error| error.to_string())?;
+            let status =
+                vapor_core::role_status(&installation).map_err(|error| error.to_string())?;
             println!("Installed role: {}", status.installed_role);
             println!("Role state: {}", status.state_path.display());
             Ok(())
@@ -126,10 +126,11 @@ fn run_role(args: Vec<String>) -> Result<(), String> {
             if args.next().is_some() {
                 return Err(format!("role {action} accepts one target role"));
             }
-            let target = target.parse::<vapor_core::VaporRole>()
+            let target = target
+                .parse::<vapor_core::VaporRole>()
                 .map_err(|error| error.to_string())?;
-            let installation = vapor_core::VaporInstallation::discover()
-                .map_err(|error| error.to_string())?;
+            let installation =
+                vapor_core::VaporInstallation::discover().map_err(|error| error.to_string())?;
             let report = if action == "promote" {
                 vapor_core::promote_role(&installation, target)
             } else {
@@ -177,8 +178,21 @@ fn run_standalone_app(mut args: Vec<String>) -> Result<(), String> {
         }
         "repair" => {
             reject_positionals(&args, "app repair")?;
+            if let Some(log) = crate::standalone::schedule_maintenance_handoff(
+                crate::standalone::StandaloneMaintenanceAction::Repair,
+            )? {
+                println!(
+                    "Repair will finish after this Vapor process closes. Result log: {}",
+                    log.display()
+                );
+                return Ok(());
+            }
             let report = crate::standalone::repair_latest()?;
-            println!("Vapor {} was repaired and activated at {}.", report.version, report.release_root.display());
+            println!(
+                "Vapor {} was repaired and activated at {}.",
+                report.version,
+                report.release_root.display()
+            );
             Ok(())
         }
         "versions" => {
@@ -213,8 +227,19 @@ fn run_standalone_app(mut args: Vec<String>) -> Result<(), String> {
             if args.as_slice() != ["--confirm"] {
                 return Err("No data was removed. Repeat `vapor-installer app uninstall --confirm` to remove Vapor's installed program versions while preserving user data and source.".to_owned());
             }
+            if let Some(log) = crate::standalone::schedule_maintenance_handoff(
+                crate::standalone::StandaloneMaintenanceAction::Uninstall,
+            )? {
+                println!(
+                    "Removal will finish after this Vapor process closes. Result log: {}",
+                    log.display()
+                );
+                return Ok(());
+            }
             let preserved = crate::standalone::uninstall_app()?;
-            println!("Vapor program versions and shell integration were removed. User data and source were preserved.");
+            println!(
+                "Vapor program versions and shell integration were removed. User data and source were preserved."
+            );
             for path in preserved {
                 println!("Preserved unrecognized app entry: {}", path.display());
             }
@@ -251,7 +276,8 @@ fn erase_all(args: Vec<String>) -> Result<(), String> {
         match arg.as_str() {
             "--app-root" => {
                 app_root = Some(PathBuf::from(
-                    iter.next().ok_or_else(|| "--app-root requires a path".to_owned())?,
+                    iter.next()
+                        .ok_or_else(|| "--app-root requires a path".to_owned())?,
                 ));
             }
             "--confirm" => confirmed = true,
@@ -259,33 +285,40 @@ fn erase_all(args: Vec<String>) -> Result<(), String> {
         }
     }
     if app_root.is_none() {
-        return erase_standalone_vapor_data(if confirmed { vec!["--confirm".to_owned()] } else { Vec::new() });
+        return erase_standalone_vapor_data(if confirmed {
+            vec!["--confirm".to_owned()]
+        } else {
+            Vec::new()
+        });
     }
     let installation = match app_root {
         Some(root) => vapor_core::VaporInstallation::from_explicit_root(root),
         None => vapor_core::VaporInstallation::discover(),
     }
     .map_err(|error| error.to_string())?;
-    println!("Vapor User Data: {}", installation.user_data_root().display());
+    println!(
+        "Vapor User Data: {}",
+        installation.user_data_root().display()
+    );
     if let Ok(state) = vapor_core::source_state(&installation) {
         let registered_root = state
             .superworkspace
             .or(state.active)
             .or_else(|| (state.known.len() == 1).then(|| state.known[0].clone()));
         if let Some(root) = registered_root {
-        println!("Registered source workspace: {}", root.display());
-        for name in [".idea", ".run"] {
-            let generated = root.join(name);
-            if generated.exists() {
-                println!("  generated IDE state: {}", generated.display());
+            println!("Registered source workspace: {}", root.display());
+            for name in [".idea", ".run"] {
+                let generated = root.join(name);
+                if generated.exists() {
+                    println!("  generated IDE state: {}", generated.display());
+                }
             }
-        }
-        if let Ok(workspace) = vapor_core::VaporSuperworkspace::discover_from(&root) {
-            for repository in workspace.repositories {
-                println!("  source checkout: {}", repository.root.display());
+            if let Ok(workspace) = vapor_core::VaporSuperworkspace::discover_from(&root) {
+                for repository in workspace.repositories {
+                    println!("  source checkout: {}", repository.root.display());
+                }
             }
-        }
-        println!("Unrecognized neighboring files in this workspace are preserved.");
+            println!("Unrecognized neighboring files in this workspace are preserved.");
         }
     }
     for name in ["state", "rustup-home", "cargo-home", "development"] {
@@ -319,7 +352,10 @@ fn erase_standalone_vapor_data(args: Vec<String>) -> Result<(), String> {
         _ => return Err("usage: vapor-installer app erase-all [--confirm]".to_owned()),
     };
     let plan = vapor_core::plan_vapor_data_erasure().map_err(|error| error.to_string())?;
-    println!("Vapor User Data to erase: {}", plan.user_data_root.display());
+    println!(
+        "Vapor User Data to erase: {}",
+        plan.user_data_root.display()
+    );
     if let Some(root) = &plan.superworkspace_root {
         println!("Registered source workspace: {}", root.display());
     }
@@ -335,9 +371,11 @@ fn erase_standalone_vapor_data(args: Vec<String>) -> Result<(), String> {
     if !confirmed {
         return Err("No data was removed. Review the paths above, then repeat with `--confirm` to permanently erase Vapor data.".to_owned());
     }
-    let report = vapor_core::erase_all_vapor_data_from_plan(&plan)
-        .map_err(|error| error.to_string())?;
-    println!("Vapor User Data and registered source checkouts were erased. Steam-managed Loo-Cast remains installed.");
+    let report =
+        vapor_core::erase_all_vapor_data_from_plan(&plan).map_err(|error| error.to_string())?;
+    println!(
+        "Vapor User Data and registered source checkouts were erased. Steam-managed Loo-Cast remains installed."
+    );
     for path in report.preserved_superworkspace_entries {
         println!("Preserved neighboring entry: {}", path.display());
     }
@@ -362,12 +400,14 @@ fn run_toolchain(mut args: Vec<String>) -> Result<(), String> {
     };
     match command.as_str() {
         "install" if args.as_slice() == ["--dry-run"] => {
-            println!("dry-run: would install Rust/Cargo and cross tools in Vapor User Data");
+            println!("dry-run: would reconcile Vapor's Developer capabilities in User Data");
             Ok(())
         }
         "install" if args.is_empty() => script_bridge::install_managed_toolchain(),
         "install" => Err("usage: vapor-installer toolchain install [--dry-run]".to_owned()),
-        other => Err(format!("unknown toolchain subcommand '{other}'; use install")),
+        other => Err(format!(
+            "unknown toolchain subcommand '{other}'; use install"
+        )),
     }
 }
 

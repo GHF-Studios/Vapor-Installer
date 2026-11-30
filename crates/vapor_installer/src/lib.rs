@@ -7,8 +7,8 @@
 pub mod app_release;
 pub mod cli;
 pub mod release;
-pub mod standalone;
 mod script_bridge;
+pub mod standalone;
 
 use std::path::Path;
 
@@ -28,8 +28,8 @@ pub fn setup_player_for_app_root(app_root: &Path) -> Result<(), String> {
     script_bridge::setup_player_for(app_root)
 }
 
-/// Install the app-local Rust, cross-compilation tools, and setup state used
-/// by the Developer role. GUI and CLI entrypoints share this implementation.
+/// Prepare Player state and reconcile the Core-owned Developer capabilities
+/// used by this Vapor Installation. GUI and CLI entrypoints share this boundary.
 pub fn setup_development_for_app_root_with_progress(
     app_root: &Path,
     report_progress: impl FnMut(&str),
