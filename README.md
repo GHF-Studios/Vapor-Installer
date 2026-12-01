@@ -38,7 +38,8 @@ vapor-installer uninstall [--app-root PATH]
 
 vapor-installer erase-all [--app-root PATH] --confirm
   -> preflighted deletion of Vapor User Data and every source repository
-     registered in the canonical Superworkspace; unrecognized neighboring
+     registered in the canonical Superworkspace; existing legacy XDG/AppData
+     state and settings roots are listed and removed too, while unrecognized neighboring
      files and the Steam-owned Loo-Cast depot are preserved
 
 vapor-installer dev-env status
@@ -124,19 +125,19 @@ template is `Standalone-App.vapor.toml`; the release assembler places it in the
 archive as `App.vapor.toml` with the release version. It must not reuse the
 Steam-owned root `App.vapor.toml`, which contains Loo-Cast product metadata.
 
-On Linux the product path is `$XDG_DATA_HOME/vapor/apps/vapor` (falling back
-to `~/.local/share/vapor/apps/vapor`); on Windows it is
-`%LOCALAPPDATA%/Vapor/apps/vapor`. Releases are stored under `releases/` and
+On Linux the product path is `~/Vapor/user-data/apps/vapor`; on Windows it is
+`%USERPROFILE%/Vapor/user-data/apps/vapor`. Releases are stored under `releases/` and
 the active version is an atomically replaced pointer. The current stable feed,
 rather than this source checkout, determines which signed setup release is
 downloadable.
 
 Erase-all is an explicit permanent-data-removal path. The standalone form
 (`vapor-installer app erase-all`) works even after the Vapor program has been
-removed. Without `--confirm`, it prints the exact Vapor User Data, registered
-source checkout, and workspace metadata paths and performs no deletion. The
-Installer UI offers the same path with a reviewable confirmation. It preserves
-unrecognized neighboring files and leaves Steam-managed Loo-Cast installed.
+removed. Without `--confirm`, it prints the exact Vapor User Data, existing
+legacy state/configuration roots, registered source checkout, and workspace metadata paths
+and performs no deletion. The Installer UI offers the same path with a
+reviewable confirmation. It preserves unrecognized neighboring files and
+leaves Steam-managed Loo-Cast installed.
 Ordinary standalone uninstall removes the program and its shell/environment
 integration while preserving source and User Data. The Windows CI smoke is a
 post-publication check: it can detect a broken release, but cannot prevent the

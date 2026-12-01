@@ -1018,6 +1018,12 @@ impl eframe::App for InstallerApp {
                     if let Some(plan) = &self.vapor_data_erasure_plan {
                         ui.label("Vapor User Data to remove:");
                         ui.monospace(plan.user_data_root.display().to_string());
+                        if !plan.legacy_vapor_roots.is_empty() {
+                            ui.label("Legacy Vapor data and settings from earlier installs to remove:");
+                            for path in &plan.legacy_vapor_roots {
+                                ui.monospace(path.display().to_string());
+                            }
+                        }
                         if let Some(root) = &plan.superworkspace_root {
                             ui.label("Registered source workspace:");
                             ui.monospace(root.display().to_string());

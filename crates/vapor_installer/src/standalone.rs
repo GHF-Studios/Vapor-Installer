@@ -1210,8 +1210,8 @@ mod tests {
             StandaloneMaintenanceAction::Uninstall,
             Path::new("C:\\Temp\\vapor\\worker-ready"),
             Path::new("C:\\Temp\\vapor"),
-            Path::new("C:\\Users\\test\\Vapor\\logs\\maintenance.log"),
-            Path::new("C:\\Users\\test\\Vapor"),
+            Path::new("C:\\Users\\test\\Vapor\\user-data\\logs\\maintenance.log"),
+            Path::new("C:\\Users\\test\\Vapor\\user-data"),
         );
 
         assert!(script.contains("[Diagnostics.Process]::GetProcessById($parentId)"));
@@ -1219,7 +1219,7 @@ mod tests {
         assert!(script.contains("$arguments = @($operation, '--handoff-worker')"));
         assert!(script.contains("$arguments += '--confirm'"));
         assert!(script.contains("$env:VAPOR_HOME = $null"));
-        assert!(script.contains("$env:VAPOR_USER_DATA_ROOT = 'C:\\Users\\test\\Vapor'"));
+        assert!(script.contains("$env:VAPOR_USER_DATA_ROOT = 'C:\\Users\\test\\Vapor\\user-data'"));
         assert!(script.contains("[Text.UTF8Encoding]::new($false)"));
         assert!(script.contains("Remove-Item -LiteralPath $stage"));
     }

@@ -356,6 +356,9 @@ fn erase_standalone_vapor_data(args: Vec<String>) -> Result<(), String> {
         "Vapor User Data to erase: {}",
         plan.user_data_root.display()
     );
+    for path in &plan.legacy_vapor_roots {
+        println!("Legacy Vapor data/config to erase: {}", path.display());
+    }
     if let Some(root) = &plan.superworkspace_root {
         println!("Registered source workspace: {}", root.display());
     }
