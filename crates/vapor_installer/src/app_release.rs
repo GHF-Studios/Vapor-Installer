@@ -16,10 +16,14 @@ use std::{
 
 const LEGACY_MANIFEST_SCHEMA: u32 = 1;
 const MANAGED_GIT_MANIFEST_SCHEMA: u32 = 2;
+const MANAGED_OPENSSH_MANIFEST_SCHEMA: u32 = 3;
 const MAX_MANIFEST_SIZE: usize = 64 * 1024;
 const MAX_GIT_ARTIFACT_SIZE: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_GIT_SOURCE_SIZE: u64 = 8 * 1024 * 1024 * 1024;
 const MAX_GIT_NOTICES_SIZE: u64 = 64 * 1024 * 1024;
+const MAX_OPENSSH_ARTIFACT_SIZE: u64 = 512 * 1024 * 1024;
+const MAX_OPENSSH_SOURCE_SIZE: u64 = 128 * 1024 * 1024;
+const MAX_OPENSSH_NOTICES_SIZE: u64 = 8 * 1024 * 1024;
 const RELEASE_ORIGIN: &str = "https://vapor.ghf-studios.site/api/updates/v1/vapor/releases/";
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -34,6 +38,8 @@ pub struct VaporAppRelease {
     #[serde(default)]
     pub managed_git: Option<ManagedGitRelease>,
     #[serde(default)]
+    pub managed_openssh: Option<ManagedOpenSshRelease>,
+    #[serde(default)]
     pub release_notes_url: Option<String>,
 }
 
@@ -47,6 +53,16 @@ pub struct ReleaseArtifact {
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct ManagedGitRelease {
     pub version: Version,
+    pub platform: String,
+    pub artifact: ReleaseArtifact,
+    pub source: ReleaseArtifact,
+    pub notices: ReleaseArtifact,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedOpenSshRelease {
+    pub version: String,
     pub platform: String,
     pub artifact: ReleaseArtifact,
     pub source: ReleaseArtifact,
@@ -250,9 +266,12 @@ pub fn verify_manifest(
         .map_err(ReleaseVerificationError::InvalidManifest)?;
     if !matches!(
         manifest.schema,
-        LEGACY_MANIFEST_SCHEMA | MANAGED_GIT_MANIFEST_SCHEMA
+        LEGACY_MANIFEST_SCHEMA | MANAGED_GIT_MANIFEST_SCHEMA | MANAGED_OPENSSH_MANIFEST_SCHEMA
     ) || (manifest.schema == LEGACY_MANIFEST_SCHEMA && manifest.managed_git.is_some())
         || (manifest.schema == MANAGED_GIT_MANIFEST_SCHEMA && manifest.managed_git.is_none())
+        || (manifest.schema != MANAGED_OPENSSH_MANIFEST_SCHEMA && manifest.managed_openssh.is_some())
+        || (manifest.schema == MANAGED_OPENSSH_MANIFEST_SCHEMA
+            && manifest.managed_openssh.is_none())
     {
         return Err(ReleaseVerificationError::UnsupportedSchema(manifest.schema));
     }
@@ -293,6 +312,9 @@ pub fn verify_manifest(
     validate_hex_digest(&manifest.artifact.sha256)?;
     if let Some(git) = &manifest.managed_git {
         validate_managed_git(git, &manifest.version, &manifest.platform)?;
+    }
+    if let Some(openssh) = &manifest.managed_openssh {
+        validate_managed_openssh(openssh, &manifest.version.to_string(), &manifest.platform)?;
     }
 
     let key = trusted_keys
@@ -389,6 +411,42 @@ fn validate_managed_git(
     Ok(())
 }
 
+fn validate_managed_openssh(
+    openssh: &ManagedOpenSshRelease,
+    release_version: &str,
+    release_platform: &str,
+) -> Result<(), ReleaseVerificationError> {
+    if !valid_openssh_version(&openssh.version) {
+        return Err(ReleaseVerificationError::InvalidManagedOpenSshVersion);
+    }
+    if openssh.platform != release_platform {
+        return Err(ReleaseVerificationError::InvalidManagedOpenSshPlatform);
+    }
+    let base = format!("{RELEASE_ORIGIN}{release_version}/{release_platform}");
+    for (asset, file_name, maximum_size) in [
+        (&openssh.artifact, "openssh.tar.gz", MAX_OPENSSH_ARTIFACT_SIZE),
+        (&openssh.source, "openssh-source.tar.gz", MAX_OPENSSH_SOURCE_SIZE),
+        (&openssh.notices, "openssh-notices.tar.gz", MAX_OPENSSH_NOTICES_SIZE),
+    ] {
+        if asset.url != format!("{base}/{file_name}") {
+            return Err(ReleaseVerificationError::InvalidArtifactUrl);
+        }
+        if asset.size == 0 || asset.size > maximum_size {
+            return Err(ReleaseVerificationError::InvalidArtifactSize);
+        }
+        validate_lowercase_hex_digest(&asset.sha256)?;
+    }
+    Ok(())
+}
+
+fn valid_openssh_version(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b'+'))
+}
+
 fn validate_hex_digest(hex: &str) -> Result<(), ReleaseVerificationError> {
     if hex.len() != 64 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(ReleaseVerificationError::InvalidDigest);
@@ -473,6 +531,8 @@ pub enum ReleaseVerificationError {
     },
     InvalidArtifactUrl,
     InvalidManagedGitVersion,
+    InvalidManagedOpenSshVersion,
+    InvalidManagedOpenSshPlatform,
     InvalidDigest,
     InvalidArtifactSize,
     UnknownKey(String),
@@ -536,6 +596,12 @@ impl fmt::Display for ReleaseVerificationError {
             Self::InvalidManagedGitVersion => {
                 formatter.write_str("managed Git version must be a stable SemVer release")
             }
+            Self::InvalidManagedOpenSshVersion => {
+                formatter.write_str("managed OpenSSH version is invalid")
+            }
+            Self::InvalidManagedOpenSshPlatform => {
+                formatter.write_str("managed OpenSSH platform does not match the release")
+            }
             Self::InvalidDigest => {
                 formatter.write_str("artifact SHA-256 must be 64 hexadecimal characters")
             }
@@ -567,3 +633,46 @@ impl fmt::Display for ReleaseVerificationError {
 }
 
 impl std::error::Error for ReleaseVerificationError {}
+
+#[cfg(test)]
+mod managed_openssh_tests {
+    use super::*;
+
+    fn artifact(name: &str) -> ReleaseArtifact {
+        ReleaseArtifact {
+            url: format!("{RELEASE_ORIGIN}0.5.0-pre-alpha-0.1.2/linux-x86_64/{name}"),
+            size: 12,
+            sha256: "a".repeat(64),
+        }
+    }
+
+    fn record(version: &str) -> ManagedOpenSshRelease {
+        ManagedOpenSshRelease {
+            version: version.to_owned(),
+            platform: "linux-x86_64".to_owned(),
+            artifact: artifact("openssh.tar.gz"),
+            source: artifact("openssh-source.tar.gz"),
+            notices: artifact("openssh-notices.tar.gz"),
+        }
+    }
+
+    #[test]
+    fn managed_openssh_accepts_exact_upstream_version_and_canonical_records() {
+        assert!(validate_managed_openssh(&record("10.6p2"), "0.5.0-pre-alpha-0.1.2", "linux-x86_64").is_ok());
+    }
+
+    #[test]
+    fn managed_openssh_rejects_bad_platform_paths_digest_and_size() {
+        assert!(validate_managed_openssh(&record("../ssh"), "0.5.0-pre-alpha-0.1.2", "linux-x86_64").is_err());
+        assert!(validate_managed_openssh(&record("10.6p2"), "0.5.0-pre-alpha-0.1.2", "windows-x86_64").is_err());
+        let mut bad = record("10.6p2");
+        bad.artifact.url.push_str("?redirect=1");
+        assert!(validate_managed_openssh(&bad, "0.5.0-pre-alpha-0.1.2", "linux-x86_64").is_err());
+        let mut bad = record("10.6p2");
+        bad.source.sha256 = "A".repeat(64);
+        assert!(validate_managed_openssh(&bad, "0.5.0-pre-alpha-0.1.2", "linux-x86_64").is_err());
+        let mut bad = record("10.6p2");
+        bad.notices.size = 0;
+        assert!(validate_managed_openssh(&bad, "0.5.0-pre-alpha-0.1.2", "linux-x86_64").is_err());
+    }
+}
