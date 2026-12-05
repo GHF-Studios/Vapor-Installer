@@ -14,6 +14,21 @@ update, or uninstall Vapor; removing Loo-Cast leaves Vapor and its data in place
 The Steam handoff only locates Vapor and passes its own product directory as
 context.
 
+## Per-user path roots
+
+Vapor keeps the source home separate from managed runtime and build data.
+Source checkouts live under `~/Vapor/sources` on Linux and
+`%USERPROFILE%\Vapor\sources` on Windows. Managed data, including installed
+releases, toolchains, Cargo state, caches, and generated output, defaults to
+`$XDG_DATA_HOME/vapor` when `XDG_DATA_HOME` is absolute, otherwise
+`~/.local/share/vapor`; Windows uses `%LOCALAPPDATA%\Vapor`. An absolute
+`VAPOR_USER_DATA_ROOT` overrides that managed-data location. `XDG_CONFIG_HOME`
+is reserved for configuration that belongs in the XDG config area; it does not
+relocate toolchains or build data.
+
+Existing `~/Vapor/user-data` contents are preserved in place. Setup and repair
+do not migrate or remove that legacy tree.
+
 Repair and uninstall operate on Vapor-owned files and machine integration.
 Uninstall preserves the user's `data`, `sources`, `content`, and cache unless
 the user separately chooses to remove them. It never deletes Steam-owned
@@ -61,12 +76,16 @@ vapor-installer erase all --app-root PATH --confirm "ERASE VAPOR"
   -> remove command registration, then hand deletion to an external helper
      that waits for the installer process to exit before removing Vapor Home
 
-vapor-installer ide patch-rustrover --super-workspace PATH [--app-root PATH]
-  -> in-process RustRover project patch
+vapor-installer ide repair [--super-workspace PATH] [--app-root PATH]
+  -> in-process RustRover project repair; `patch-rustrover` remains a compatibility alias
 
 vapor-installer ide run --workflow WORKFLOW --super-workspace PATH [--app-root PATH]
   -> in-process RustRover workflow launcher
 ```
+
+Developer setup repairs RustRover project settings automatically. See
+[`../docs/rustrover-setup.md`](../docs/rustrover-setup.md) for one-time IDE
+preferences and managed toolchain locations.
 
 `post-install` and `pre-uninstall` are also delegated to the matching lifecycle
 anchor scripts.
@@ -125,9 +144,11 @@ template is `Standalone-App.vapor.toml`; the release assembler places it in the
 archive as `App.vapor.toml` with the release version. It must not reuse the
 Steam-owned root `App.vapor.toml`, which contains Loo-Cast product metadata.
 
-On Linux the product path is `~/Vapor/user-data/apps/vapor`; on Windows it is
-`%USERPROFILE%/Vapor/user-data/apps/vapor`. Releases are stored under `releases/` and
-the active version is an atomically replaced pointer. The current stable feed,
+On Linux the product path is `$XDG_DATA_HOME/vapor/apps/vapor` when
+`XDG_DATA_HOME` is absolute, otherwise `~/.local/share/vapor/apps/vapor`; on
+Windows it is `%LOCALAPPDATA%\Vapor\apps\vapor`. An absolute
+`VAPOR_USER_DATA_ROOT` changes the managed-data root. Releases are stored under
+`releases/` and the active version is an atomically replaced pointer. The current stable feed,
 rather than this source checkout, determines which signed setup release is
 downloadable.
 
@@ -138,8 +159,11 @@ legacy state/configuration roots, registered source checkout, and workspace meta
 and performs no deletion. The Installer UI offers the same path with a
 reviewable confirmation. It preserves unrecognized neighboring files and
 leaves Steam-managed Loo-Cast installed.
-Ordinary standalone uninstall removes the program and its shell/environment
-integration while preserving source and User Data. The Windows CI smoke is a
+Ordinary standalone uninstall stops a registered local Actions runner before
+removing the app, then removes the program and its shell/environment
+integration while preserving source, runner registration/payload, and other
+User Data. If the runner cannot be stopped, uninstall is cancelled and the
+runtime remains available for repair. The Windows CI smoke is a
 post-publication check: it can detect a broken release, but cannot prevent the
 stable pointer from advancing before that check runs.
 

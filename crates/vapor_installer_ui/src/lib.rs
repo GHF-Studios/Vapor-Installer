@@ -18,6 +18,7 @@ pub struct InstallerApp {
     receiver: Option<mpsc::Receiver<Result<InstallerTaskResult, String>>>,
     progress_receiver: Option<mpsc::Receiver<String>>,
     confirm_uninstall: bool,
+    confirm_developer_tool_removal: bool,
     confirm_standalone_uninstall: bool,
     confirm_vapor_data_erasure: bool,
     vapor_data_erasure_plan: Option<vapor_core::VaporDataErasurePlan>,
@@ -65,6 +66,7 @@ impl InstallerApp {
             receiver: None,
             progress_receiver: None,
             confirm_uninstall: false,
+            confirm_developer_tool_removal: false,
             confirm_standalone_uninstall: false,
             confirm_vapor_data_erasure: false,
             vapor_data_erasure_plan: None,
@@ -88,6 +90,7 @@ impl InstallerApp {
             receiver: None,
             progress_receiver: None,
             confirm_uninstall: false,
+            confirm_developer_tool_removal: false,
             confirm_standalone_uninstall: false,
             confirm_vapor_data_erasure: false,
             vapor_data_erasure_plan: None,
@@ -110,22 +113,9 @@ impl InstallerApp {
         self.status = format!("Running installer {}…", operation.label());
         thread::spawn(move || {
             let result = match operation {
-                InstallerOperation::Status => vapor_core::diagnose_managed_state_for(&installation)
-                    .map(|status| {
-                        format!(
-                            "Installation: {}\nHealthy: {}\nToolchain: {} ({})\nProjects: {}",
-                            status.installation_root.display(),
-                            status.is_healthy(),
-                            status.toolchain_version,
-                            if status.toolchain_installed {
-                                "installed"
-                            } else {
-                                "missing"
-                            },
-                            status.current_projects,
-                        )
-                    })
-                    .map_err(|error| error.to_string()),
+                InstallerOperation::Status => {
+                    vapor_installer::developer_setup_status_for_installation(&installation)
+                }
                 InstallerOperation::Install => {
                     vapor_installer::prepare_player_installation(&installation).map(|report| {
                         format!(
@@ -136,22 +126,16 @@ impl InstallerApp {
                     })
                 }
                 InstallerOperation::Repair => {
-                    vapor_installer::prepare_player_installation(&installation)
-                        .and_then(|_| {
-                            vapor_core::repair_managed_state_for(&installation)
-                                .map_err(|error| error.to_string())
-                        })
-                        .map(|report| {
-                            format!(
-                                "Repair complete. Installation: {}\nHealthy: {}",
-                                report.status.installation_root.display(),
-                                report.status.is_healthy(),
-                            )
-                        })
+                    vapor_installer::repair_installation_for(&installation).map(|report| {
+                        format!(
+                            "Repair complete. Installation: {}\nHealthy: {}",
+                            report.status.installation_root.display(),
+                            report.status.is_healthy(),
+                        )
+                    })
                 }
-                InstallerOperation::Uninstall => vapor_core::uninstall_installation_for(
+                InstallerOperation::Uninstall => vapor_installer::uninstall_installation_for(
                     &installation,
-                    vapor_core::UninstallOptions::default(),
                 )
                 .map(|report| {
                     format!(
@@ -165,6 +149,29 @@ impl InstallerApp {
                 message,
                 role: None,
                 close_after_handoff: false,
+            });
+            let _ = sender.send(result);
+        });
+    }
+
+    fn remove_developer_tools(&mut self) {
+        let Some(home) = self
+            .installation
+            .as_ref()
+            .map(|installation| installation.root.clone())
+        else {
+            return;
+        };
+        let (sender, receiver) = mpsc::channel();
+        self.receiver = Some(receiver);
+        self.status = "Stopping the optional runner and removing Developer tools…".to_owned();
+        thread::spawn(move || {
+            let result = vapor_installer::teardown_development_for_app_root(&home).and_then(|_| {
+                run_service_action(&home, DeveloperAction::RefreshInstallationRole, false, None)
+            });
+            let result = result.map(|mut result| {
+                result.message = "Developer tools were removed. Player setup is active; source checkouts and Cargo build outputs were preserved.".to_owned();
+                result
             });
             let _ = sender.send(result);
         });
@@ -642,8 +649,19 @@ impl InstallerApp {
             if current == vapor_core::VaporRole::Developer {
                 ui.add_space(6.0);
                 ui.strong("Developer tools");
+                if ui
+                    .add_enabled(
+                        self.receiver.is_none(),
+                        egui::Button::new("Remove Developer tools…"),
+                    )
+                    .clicked()
+                {
+                    self.confirm_developer_tool_removal = true;
+                }
                 ui.horizontal_wrapped(|ui| {
                     ui.label(format!("Rust + Cargo: {}", readiness(self.role.rust_ready)));
+                    ui.label(format!("Git: {}", readiness(self.role.git_ready)));
+                    ui.label(format!("SteamCMD: {}", readiness(self.role.steamcmd_ready)));
                     ui.label(format!(
                         "Rust Analyzer: {}",
                         readiness(self.role.rust_analyzer_ready)
@@ -676,7 +694,7 @@ impl InstallerApp {
                     )
                     .clicked()
             {
-                self.run_installer(InstallerOperation::Repair);
+                self.run_role_transition(vapor_core::VaporRole::Developer, true);
             }
         });
     }
@@ -689,7 +707,7 @@ fn parsed_installation_role(snapshot: &InstallationRoleSnapshot) -> Option<vapor
 fn role_description(role: vapor_core::VaporRole) -> &'static str {
     match role {
         vapor_core::VaporRole::Player => {
-            "Play compositions and install content. Developer tools are not installed."
+            "Play compositions and install content. Switching to Player keeps existing Developer tools until you remove them explicitly."
         }
         vapor_core::VaporRole::Developer => {
             "Create content or work on Vapor. Vapor prepares the complete supported development toolchain."
@@ -992,6 +1010,23 @@ impl eframe::App for InstallerApp {
                     });
                 });
         }
+        if self.confirm_developer_tool_removal {
+            egui::Window::new("Remove Developer tools?")
+                .collapsible(false)
+                .resizable(false)
+                .show(ui.ctx(), |ui| {
+                    ui.label("This returns Vapor to Player mode, stops the optional local Actions runner, and removes its managed Developer toolchains. Source checkouts, Cargo build outputs, and runner registration are retained.");
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() {
+                            self.confirm_developer_tool_removal = false;
+                        }
+                        if ui.button("Remove Developer tools").clicked() {
+                            self.confirm_developer_tool_removal = false;
+                            self.remove_developer_tools();
+                        }
+                    });
+                });
+        }
         if self.confirm_standalone_uninstall {
             egui::Window::new("Remove Vapor?")
                 .collapsible(false)
@@ -1073,7 +1108,8 @@ impl eframe::App for InstallerApp {
 #[cfg(test)]
 mod tests {
     use super::{
-        InstallerApp, parsed_installation_role, resolve_service_path, sync_role_selection,
+        InstallerApp, parsed_installation_role, resolve_service_path, role_description,
+        sync_role_selection,
     };
     use vapor_client_protocol::InstallationRoleSnapshot;
 
@@ -1123,6 +1159,11 @@ mod tests {
             parsed_installation_role(&snapshot),
             Some(vapor_core::VaporRole::Player)
         );
+    }
+
+    #[test]
+    fn player_role_explains_that_developer_tools_can_be_kept() {
+        assert!(role_description(vapor_core::VaporRole::Player).contains("keeps"));
     }
 
     #[test]

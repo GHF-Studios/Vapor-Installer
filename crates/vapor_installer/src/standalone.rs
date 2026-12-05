@@ -874,6 +874,7 @@ fn validate_release_payload(root: &Path) -> Result<(), String> {
         format!("vapor-installer{}", std::env::consts::EXE_SUFFIX),
         format!("vapor-gui{}", std::env::consts::EXE_SUFFIX),
         format!("vapor-client-service{}", std::env::consts::EXE_SUFFIX),
+        format!("vapor-steam-provider{}", std::env::consts::EXE_SUFFIX),
         format!("vapor-ide-host{}", std::env::consts::EXE_SUFFIX),
     ];
     #[cfg(target_os = "linux")]
