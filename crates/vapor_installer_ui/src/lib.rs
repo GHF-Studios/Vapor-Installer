@@ -667,6 +667,9 @@ impl InstallerApp {
                 ui.add_space(6.0);
                 ui.strong("System prerequisite: Git");
                 ui.label("Developer setup needs compatible system Git. Vapor will not install or remove OS packages.");
+                if let Some(reason) = &self.role.git_error {
+                    ui.colored_label(egui::Color32::YELLOW, reason);
+                }
                 if let Some(command) = vapor_core::git_provider::system_git_install_command() {
                     #[cfg(windows)]
                     ui.label("If WinGet is available, use this to install Git:");
@@ -694,9 +697,22 @@ impl InstallerApp {
                     #[cfg(not(windows))]
                     ui.label("If Git is already installed but below the required version, update the existing package with your distribution's package manager.");
                     ui.label("If a detected Git still fails compatibility checks, repair or reinstall that system Git installation.");
-                    ui.label("Run the command yourself, then retry Developer setup.");
+                    ui.label("Run the command yourself, then recheck Git here. Restart Vapor if the newly installed Git is not detected.");
                 } else {
                     ui.label("If Git is missing, install it system-wide. If it is already installed but below the required version, update it with your distribution's package manager. Vapor will not install or remove system packages.");
+                }
+                if ui
+                    .add_enabled(
+                        self.can_start_operation(),
+                        egui::Button::new(if self.receiver.is_some() {
+                            "Checking prerequisites…"
+                        } else {
+                            "Recheck system Git"
+                        }),
+                    )
+                    .clicked()
+                {
+                    self.refresh_role();
                 }
             }
             let changing = self.selected_role != current;
@@ -707,7 +723,10 @@ impl InstallerApp {
             };
             if ui
                 .add_enabled(
-                    self.can_start_operation() && changing,
+                    self.can_start_operation()
+                        && changing
+                        && !(self.selected_role == vapor_core::VaporRole::Developer
+                            && !self.role.git_ready),
                     egui::Button::new(if changing {
                         action.to_owned()
                     } else {
