@@ -159,11 +159,8 @@ legacy state/configuration roots, registered source checkout, and workspace meta
 and performs no deletion. The Installer UI offers the same path with a
 reviewable confirmation. It preserves unrecognized neighboring files and
 leaves Steam-managed Loo-Cast installed.
-Ordinary standalone uninstall stops a registered local Actions runner before
-removing the app, then removes the program and its shell/environment
-integration while preserving source, runner registration/payload, and other
-User Data. If the runner cannot be stopped, uninstall is cancelled and the
-runtime remains available for repair. The Windows CI smoke is a
+Ordinary standalone uninstall removes the program and its shell/environment
+integration while preserving source and other User Data. The Windows CI smoke is a
 post-publication check: it can detect a broken release, but cannot prevent the
 stable pointer from advancing before that check runs.
 

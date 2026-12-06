@@ -183,7 +183,7 @@ impl InstallerApp {
         };
         let (sender, receiver) = mpsc::channel();
         self.receiver = Some(receiver);
-        self.status = "Stopping the optional runner and removing Developer tools…".to_owned();
+        self.status = "Removing Developer tools and returning to Player setup…".to_owned();
         thread::spawn(move || {
             let result = vapor_installer::teardown_development_for_app_root(&home).and_then(|_| {
                 run_service_action(&home, DeveloperAction::RefreshInstallationRole, false, None)
@@ -663,6 +663,42 @@ impl InstallerApp {
                     });
             });
             ui.label(role_description(self.selected_role));
+            if self.selected_role == vapor_core::VaporRole::Developer && !self.role.git_ready {
+                ui.add_space(6.0);
+                ui.strong("System prerequisite: Git");
+                ui.label("Developer setup needs compatible system Git. Vapor will not install or remove OS packages.");
+                if let Some(command) = vapor_core::git_provider::system_git_install_command() {
+                    #[cfg(windows)]
+                    ui.label("If WinGet is available, use this to install Git:");
+                    #[cfg(not(windows))]
+                    ui.label("If Git is missing, use this package-manager command to install it:");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.monospace(&command);
+                        if ui.button("Copy command").clicked() {
+                            ui.ctx().copy_text(command.clone());
+                        }
+                    });
+                    #[cfg(windows)]
+                    {
+                        if let Some(command) = vapor_core::git_provider::system_git_upgrade_command() {
+                            ui.label("If Git is already installed but too old, upgrade it:");
+                            ui.horizontal_wrapped(|ui| {
+                                ui.monospace(&command);
+                                if ui.button("Copy upgrade command").clicked() {
+                                    ui.ctx().copy_text(command.clone());
+                                }
+                            });
+                        }
+                        ui.label("If WinGet is unavailable, install Git for Windows system-wide from https://git-scm.com/download/win.");
+                    }
+                    #[cfg(not(windows))]
+                    ui.label("If Git is already installed but below the required version, update the existing package with your distribution's package manager.");
+                    ui.label("If a detected Git still fails compatibility checks, repair or reinstall that system Git installation.");
+                    ui.label("Run the command yourself, then retry Developer setup.");
+                } else {
+                    ui.label("If Git is missing, install it system-wide. If it is already installed but below the required version, update it with your distribution's package manager. Vapor will not install or remove system packages.");
+                }
+            }
             let changing = self.selected_role != current;
             let action = if self.selected_role == vapor_core::VaporRole::Developer {
                 "Set up Developer tools"
@@ -1110,7 +1146,7 @@ impl eframe::App for InstallerApp {
                 .collapsible(false)
                 .resizable(false)
                 .show(ui.ctx(), |ui| {
-                    ui.label("This returns Vapor to Player mode, stops the optional local Actions runner, and removes its managed Developer toolchains. Source checkouts, Cargo build outputs, and runner registration are retained.");
+                    ui.label("This returns Vapor to Player mode and removes its managed Developer toolchains. Source checkouts and Cargo build outputs are retained.");
                     ui.horizontal(|ui| {
                         if ui.button("Cancel").clicked() {
                             self.confirm_developer_tool_removal = false;
@@ -1149,8 +1185,14 @@ impl eframe::App for InstallerApp {
                         ui.label("Vapor User Data to remove:");
                         ui.monospace(plan.user_data_root.display().to_string());
                         if !plan.legacy_vapor_roots.is_empty() {
-                            ui.label("Legacy Vapor data and settings from earlier installs to remove:");
+                            ui.label("Verified legacy Vapor homes to remove:");
                             for path in &plan.legacy_vapor_roots {
+                                ui.monospace(path.display().to_string());
+                            }
+                        }
+                        if !plan.preserved_legacy_vapor_roots.is_empty() {
+                            ui.label("Unverified legacy Vapor-named folders preserved:");
+                            for path in &plan.preserved_legacy_vapor_roots {
                                 ui.monospace(path.display().to_string());
                             }
                         }

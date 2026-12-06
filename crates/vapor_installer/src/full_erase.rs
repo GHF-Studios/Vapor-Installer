@@ -20,41 +20,12 @@ pub fn inventory(home: &Path) -> Result<Vec<EraseTarget>, String> {
     let expected_home = env::var_os(vapor_core::VAPOR_HOME_ENV)
         .map(PathBuf::from)
         .unwrap_or_else(|| profile.join("Vapor"));
-    validate_owned_directory(home, &expected_home, true)?;
+    validate_owned_directory(home, &expected_home)?;
 
-    let mut targets = vec![EraseTarget {
+    Ok(vec![EraseTarget {
         label: "Vapor Home: applications, tools, sources, caches, content, and settings",
         path: home.to_path_buf(),
-    }];
-
-    for (label, variable, suffix) in [
-        (
-            "Legacy local Vapor state and toolchains",
-            "LOCALAPPDATA",
-            "Vapor",
-        ),
-        ("Legacy roaming Vapor settings", "APPDATA", "Vapor"),
-    ] {
-        if let Some(base) = env::var_os(variable).map(PathBuf::from) {
-            let path = base.join(suffix);
-            if path.exists() {
-                validate_owned_directory(&path, &base.join(suffix), false)?;
-                targets.push(EraseTarget { label, path });
-            }
-        }
-    }
-
-    for (label, path) in [(
-        "Vapor external tools and recovery staging",
-        PathBuf::from(r"C:\VaporTools"),
-    )] {
-        if path.exists() {
-            validate_owned_directory(&path, &path, false)?;
-            targets.push(EraseTarget { label, path });
-        }
-    }
-
-    Ok(targets)
+    }])
 }
 
 #[cfg(target_os = "linux")]
@@ -65,29 +36,12 @@ pub fn inventory(home: &Path) -> Result<Vec<EraseTarget>, String> {
     let expected_home = env::var_os(vapor_core::VAPOR_HOME_ENV)
         .map(PathBuf::from)
         .unwrap_or_else(|| user_home.join("Vapor"));
-    validate_owned_directory(home, &expected_home, true)?;
+    validate_owned_directory(home, &expected_home)?;
 
-    let mut targets = vec![EraseTarget {
+    Ok(vec![EraseTarget {
         label: "Vapor Home: applications, tools, sources, caches, content, and settings",
         path: home.to_path_buf(),
-    }];
-
-    let data_home = env::var_os("XDG_DATA_HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| user_home.join(".local/share"));
-    let legacy_client_state = data_home.join("vapor");
-    if legacy_client_state.exists() {
-        validate_owned_directory(&legacy_client_state, &legacy_client_state, false)?;
-        if fs::canonicalize(&legacy_client_state).ok() != fs::canonicalize(home).ok() {
-            targets.push(EraseTarget {
-                label: "Legacy Linux Vapor client state",
-                path: legacy_client_state,
-            });
-        }
-    }
-
-    Ok(targets)
+    }])
 }
 
 pub fn preserved_user_rust_paths(home: &Path) -> Vec<PathBuf> {
@@ -332,7 +286,6 @@ pub fn schedule(_home: &Path) -> Result<PathBuf, String> {
 fn validate_owned_directory(
     path: &Path,
     expected: &Path,
-    require_home_marker: bool,
 ) -> Result<(), String> {
     let metadata = fs::symlink_metadata(path)
         .map_err(|error| format!("Could not inspect cleanup path {}: {error}", path.display()))?;
@@ -356,16 +309,14 @@ fn validate_owned_directory(
             path.display()
         ));
     }
-    if require_home_marker {
-        let marker = actual.join("Vapor-Home.toml");
-        let source = fs::read_to_string(&marker)
-            .map_err(|error| format!("Could not verify {}: {error}", marker.display()))?;
-        if !source.contains("id = \"ghf-studios/vapor\"") {
-            return Err(format!(
-                "Refusing to erase a directory without Vapor's home identity: {}",
-                actual.display()
-            ));
-        }
+    let marker = actual.join("Vapor-Home.toml");
+    let source = fs::read_to_string(&marker)
+        .map_err(|error| format!("Could not verify {}: {error}", marker.display()))?;
+    if !source.contains("id = \"ghf-studios/vapor\"") {
+        return Err(format!(
+            "Refusing to erase a directory without Vapor's home identity: {}",
+            actual.display()
+        ));
     }
     Ok(())
 }

@@ -11,7 +11,7 @@ pub mod release;
 mod script_bridge;
 pub mod standalone;
 
-use std::{path::Path, process::Command};
+use std::path::Path;
 
 /// Current health of Vapor's generated RustRover project configuration.
 #[derive(Debug, Clone)]
@@ -215,97 +215,8 @@ pub fn repair_installation_for(
 pub fn uninstall_installation_for(
     installation: &vapor_core::VaporInstallation,
 ) -> Result<vapor_core::UninstallReport, String> {
-    let runner_registration = installation
-        .user_data_root()
-        .join("integrations/github-actions/runner.json");
-    run_installation_uninstall(
-        || {
-            run_runner_stop_if_registered(runner_registration.is_file(), || {
-                stop_optional_actions_runner(installation)
-            })
-        },
-        || {
-            vapor_core::uninstall_installation_for(
-                installation,
-                vapor_core::UninstallOptions::default(),
-            )
-            .map_err(|error| error.to_string())
-        },
-    )
-}
-
-fn stop_optional_actions_runner(
-    installation: &vapor_core::VaporInstallation,
-) -> Result<(), String> {
-    let user_data_root = installation.user_data_root();
-    let runner_root = user_data_root.join("integrations/github-actions");
-
-    let target = host_target_triple()?;
-    let cli = installation
-        .root
-        .join("bin")
-        .join(target)
-        .join(format!("vapor{}", std::env::consts::EXE_SUFFIX));
-    if !cli.is_file() {
-        return Err(format!(
-            "Vapor Actions state exists at {}, but its lifecycle CLI is missing at {}; repair Vapor before uninstalling",
-            runner_root.display(),
-            cli.display()
-        ));
-    }
-
-    println!("Stopping the optional Vapor Actions runner before uninstall...");
-    let status = Command::new(&cli)
-        .args(["actions", "disable-runner"])
-        .env(vapor_core::VAPOR_HOME_ENV, &installation.root)
-        .env(
-            vapor_product_layout::VAPOR_USER_DATA_ROOT_ENV,
-            &user_data_root,
-        )
-        .status()
-        .map_err(|error| format!("could not stop the Vapor Actions runner: {error}"))?;
-    if !status.success() {
-        return Err(format!(
-            "Vapor Actions runner stop command exited with {status}; uninstall was cancelled and the Vapor runtime was preserved"
-        ));
-    }
-    Ok(())
-}
-
-fn host_target_triple() -> Result<&'static str, String> {
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    {
-        Ok("x86_64-unknown-linux-gnu")
-    }
-    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-    {
-        Ok("x86_64-pc-windows-gnullvm")
-    }
-    #[cfg(not(any(
-        all(target_os = "linux", target_arch = "x86_64"),
-        all(target_os = "windows", target_arch = "x86_64")
-    )))]
-    {
-        Err("Vapor Actions runner uninstall is unsupported on this host".to_owned())
-    }
-}
-
-fn run_installation_uninstall<T>(
-    stop_runner: impl FnOnce() -> Result<(), String>,
-    uninstall: impl FnOnce() -> Result<T, String>,
-) -> Result<T, String> {
-    stop_runner()?;
-    uninstall()
-}
-
-fn run_runner_stop_if_registered(
-    registration_exists: bool,
-    stop_runner: impl FnOnce() -> Result<(), String>,
-) -> Result<(), String> {
-    if registration_exists {
-        stop_runner()?;
-    }
-    Ok(())
+    vapor_core::uninstall_installation_for(installation, vapor_core::UninstallOptions::default())
+        .map_err(|error| error.to_string())
 }
 
 fn run_installation_repair<T>(
@@ -398,9 +309,7 @@ mod developer_status_tests {
 
 #[cfg(test)]
 mod lifecycle_order_tests {
-    use super::{
-        run_installation_repair, run_installation_uninstall, run_runner_stop_if_registered,
-    };
+    use super::run_installation_repair;
     use std::{cell::RefCell, rc::Rc};
 
     #[test]
@@ -441,59 +350,5 @@ mod lifecycle_order_tests {
 
         assert_eq!(error, "player setup failed");
         assert!(!*repair_called.borrow());
-    }
-
-    #[test]
-    fn installation_uninstall_stops_the_runner_before_removing_the_app() {
-        let events = Rc::new(RefCell::new(Vec::new()));
-        let stop_events = Rc::clone(&events);
-        let uninstall_events = Rc::clone(&events);
-
-        let result = run_installation_uninstall(
-            || {
-                stop_events.borrow_mut().push("runner stopped");
-                Ok(())
-            },
-            || {
-                uninstall_events.borrow_mut().push("app removed");
-                Ok("removed")
-            },
-        )
-        .unwrap();
-
-        assert_eq!(result, "removed");
-        assert_eq!(&*events.borrow(), &["runner stopped", "app removed"]);
-    }
-
-    #[test]
-    fn installation_uninstall_keeps_the_app_when_the_runner_cannot_be_stopped() {
-        let uninstall_called = Rc::new(RefCell::new(false));
-        let uninstall_called_in_step = Rc::clone(&uninstall_called);
-
-        let error = run_installation_uninstall::<()>(
-            || Err("runner stop failed".to_owned()),
-            || {
-                *uninstall_called_in_step.borrow_mut() = true;
-                Ok(())
-            },
-        )
-        .unwrap_err();
-
-        assert_eq!(error, "runner stop failed");
-        assert!(!*uninstall_called.borrow());
-    }
-
-    #[test]
-    fn installation_uninstall_skips_runner_stop_when_no_runner_registration_exists() {
-        let stop_called = Rc::new(RefCell::new(false));
-        let stop_called_in_step = Rc::clone(&stop_called);
-
-        run_runner_stop_if_registered(false, || {
-            *stop_called_in_step.borrow_mut() = true;
-            Ok(())
-        })
-        .unwrap();
-
-        assert!(!*stop_called.borrow());
     }
 }

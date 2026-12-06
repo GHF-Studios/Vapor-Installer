@@ -375,7 +375,13 @@ fn erase_standalone_vapor_data(args: Vec<String>) -> Result<(), String> {
         plan.user_data_root.display()
     );
     for path in &plan.legacy_vapor_roots {
-        println!("Legacy Vapor data/config to erase: {}", path.display());
+        println!("Verified legacy Vapor home to erase: {}", path.display());
+    }
+    for path in &plan.preserved_legacy_vapor_roots {
+        println!(
+            "Preserved unverified legacy Vapor-named folder: {}",
+            path.display()
+        );
     }
     if let Some(root) = &plan.superworkspace_root {
         println!("Registered source workspace: {}", root.display());
@@ -399,6 +405,9 @@ fn erase_standalone_vapor_data(args: Vec<String>) -> Result<(), String> {
     );
     for path in report.preserved_superworkspace_entries {
         println!("Preserved neighboring entry: {}", path.display());
+    }
+    for path in report.preserved_legacy_vapor_roots {
+        println!("Preserved unverified legacy folder: {}", path.display());
     }
     Ok(())
 }
