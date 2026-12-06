@@ -13,6 +13,121 @@ pub mod standalone;
 
 use std::{path::Path, process::Command};
 
+/// Current health of Vapor's generated RustRover project configuration.
+#[derive(Debug, Clone)]
+pub struct RustRoverIntegrationStatus {
+    pub applicable: bool,
+    pub current: bool,
+    pub cargo_project_count: usize,
+    pub project_root: Option<std::path::PathBuf>,
+    pub diagnostic: Option<String>,
+}
+
+/// Result of reconciling RustRover configuration with Vapor's registered
+/// Superworkspace.
+#[derive(Debug, Clone)]
+pub struct RustRoverSyncReport {
+    pub status: RustRoverIntegrationStatus,
+    pub changed_files: Vec<std::path::PathBuf>,
+    pub reload_required: bool,
+}
+
+/// Inspect RustRover configuration using the same Core inventory as repair.
+pub fn rustrover_status_for_installation(
+    installation: &vapor_core::VaporInstallation,
+) -> Result<RustRoverIntegrationStatus, String> {
+    let maintenance = vapor_core::diagnose_managed_state_for(installation)
+        .map_err(|error| format!("could not inspect RustRover integration: {error}"))?;
+    let applicable = maintenance.installed_role.requires_developer_environment()
+        && maintenance.superworkspace_root.is_some()
+        && maintenance.current_projects > 0;
+    let current = maintenance
+        .ide_status
+        .as_ref()
+        .is_some_and(vapor_core::IdeStatus::is_current);
+    let diagnostic = if !applicable {
+        Some(
+            "RustRover sync applies after Developer setup has registered Cargo projects."
+                .to_owned(),
+        )
+    } else if maintenance.ide_status.is_none() {
+        Some(if !maintenance.toolchain_installed {
+            "Vapor-managed Rust/Cargo is not ready yet.".to_owned()
+        } else if !maintenance.jetbrains_present {
+            "RustRover project configuration has not been generated yet.".to_owned()
+        } else {
+            "RustRover project configuration could not be inspected.".to_owned()
+        })
+    } else if !current {
+        Some(
+            "RustRover configuration differs from Vapor's registered projects or toolchain."
+                .to_owned(),
+        )
+    } else {
+        None
+    };
+    Ok(RustRoverIntegrationStatus {
+        applicable,
+        current,
+        cargo_project_count: maintenance.current_projects,
+        project_root: maintenance.superworkspace_root,
+        diagnostic,
+    })
+}
+
+/// Reconcile generated RustRover project files without installing tools or
+/// changing global IDE settings.
+pub fn sync_rustrover_for_installation(
+    installation: &vapor_core::VaporInstallation,
+) -> Result<RustRoverSyncReport, String> {
+    let before = rustrover_status_for_installation(installation)?;
+    if !before.applicable {
+        return Ok(RustRoverSyncReport {
+            status: before,
+            changed_files: Vec::new(),
+            reload_required: false,
+        });
+    }
+    let source_root = before
+        .project_root
+        .as_deref()
+        .ok_or_else(|| "RustRover sync needs a registered Superworkspace".to_owned())?;
+    let changed_files =
+        vapor_core::reconcile_existing_development_environment_for(installation, source_root)
+            .map_err(|error| format!("could not sync RustRover project configuration: {error}"))?;
+    let status = rustrover_status_for_installation(installation)?;
+    let reload_required = !changed_files.is_empty();
+    Ok(RustRoverSyncReport {
+        status,
+        changed_files,
+        reload_required,
+    })
+}
+
+/// Render the RustRover summary shared by the CLI and Installer.
+pub fn format_rustrover_status(status: &RustRoverIntegrationStatus) -> String {
+    let state = if !status.applicable {
+        "not active".to_owned()
+    } else if status.current {
+        "current".to_owned()
+    } else {
+        "needs sync".to_owned()
+    };
+    let projects = if status.applicable {
+        format!("{} Cargo project(s)", status.cargo_project_count)
+    } else {
+        "no registered Developer projects".to_owned()
+    };
+    let mut line = format!("RustRover: {state} ({projects})");
+    if let Some(root) = &status.project_root {
+        line.push_str(&format!(" at {}", root.display()));
+    }
+    if let Some(diagnostic) = &status.diagnostic {
+        line.push_str(&format!(" — {diagnostic}"));
+    }
+    line
+}
+
 /// Render the single read-only Developer setup summary shared by the CLI and
 /// Installer GUI. The Core inventory remains the source of truth for paths,
 /// provider readiness, and source diagnostics.
@@ -32,6 +147,10 @@ pub fn developer_setup_status_for_installation(
         "  Managed tools:".to_owned(),
     ];
     lines.extend(format_managed_tool_status(&inventory.managed_tools));
+    match rustrover_status_for_installation(installation) {
+        Ok(ide) => lines.push(format!("  {}", format_rustrover_status(&ide))),
+        Err(error) => lines.push(format!("  RustRover status unavailable: {error}")),
+    }
     if !inventory.diagnostics.is_empty() {
         lines.push("  Diagnostics:".to_owned());
         lines.extend(
@@ -218,7 +337,7 @@ pub fn teardown_development_for_app_root(app_root: &Path) -> Result<(), String> 
 
 #[cfg(test)]
 mod developer_status_tests {
-    use super::format_managed_tool_status;
+    use super::{RustRoverIntegrationStatus, format_managed_tool_status, format_rustrover_status};
     use vapor_core::ManagedToolInventory;
 
     #[test]
@@ -246,6 +365,33 @@ mod developer_status_tests {
                 "  system Git: ready (2.56.0)",
                 "  openssh: missing — managed OpenSSH is missing",
             ]
+        );
+    }
+
+    #[test]
+    fn rustrover_status_explains_current_and_pending_sync_states() {
+        let current = RustRoverIntegrationStatus {
+            applicable: true,
+            current: true,
+            cargo_project_count: 3,
+            project_root: None,
+            diagnostic: None,
+        };
+        assert_eq!(
+            format_rustrover_status(&current),
+            "RustRover: current (3 Cargo project(s))"
+        );
+
+        let pending = RustRoverIntegrationStatus {
+            applicable: true,
+            current: false,
+            cargo_project_count: 4,
+            project_root: None,
+            diagnostic: Some("new Vapor project registered".to_owned()),
+        };
+        assert_eq!(
+            format_rustrover_status(&pending),
+            "RustRover: needs sync (4 Cargo project(s)) — new Vapor project registered"
         );
     }
 }

@@ -17,6 +17,11 @@ pub struct InstallerApp {
     status: String,
     receiver: Option<mpsc::Receiver<Result<InstallerTaskResult, String>>>,
     progress_receiver: Option<mpsc::Receiver<String>>,
+    ide_receiver: Option<mpsc::Receiver<Result<vapor_installer::RustRoverSyncReport, String>>>,
+    ide_status: Option<vapor_installer::RustRoverIntegrationStatus>,
+    ide_error: Option<String>,
+    ide_sync_message: Option<String>,
+    ide_last_check: Option<Instant>,
     confirm_uninstall: bool,
     confirm_developer_tool_removal: bool,
     confirm_standalone_uninstall: bool,
@@ -42,6 +47,10 @@ enum InstallerPage {
 }
 
 impl InstallerApp {
+    fn can_start_operation(&self) -> bool {
+        self.receiver.is_none() && self.ide_receiver.is_none()
+    }
+
     pub fn new(app_root: Option<PathBuf>) -> Self {
         let (installation, status) = match app_root {
             Some(root) => match vapor_core::VaporInstallation::from_explicit_root(root) {
@@ -65,6 +74,11 @@ impl InstallerApp {
             page: InstallerPage::Overview,
             receiver: None,
             progress_receiver: None,
+            ide_receiver: None,
+            ide_status: None,
+            ide_error: None,
+            ide_sync_message: None,
+            ide_last_check: None,
             confirm_uninstall: false,
             confirm_developer_tool_removal: false,
             confirm_standalone_uninstall: false,
@@ -89,6 +103,11 @@ impl InstallerApp {
                 .to_owned(),
             receiver: None,
             progress_receiver: None,
+            ide_receiver: None,
+            ide_status: None,
+            ide_error: None,
+            ide_sync_message: None,
+            ide_last_check: None,
             confirm_uninstall: false,
             confirm_developer_tool_removal: false,
             confirm_standalone_uninstall: false,
@@ -372,7 +391,7 @@ impl InstallerApp {
                             });
                         if ui
                             .add_enabled(
-                                self.receiver.is_none()
+                                self.can_start_operation()
                                     && !self.selected_release.is_empty()
                                     && self.selected_release != active,
                                 egui::Button::new("Use on next launch"),
@@ -394,7 +413,7 @@ impl InstallerApp {
             ui.add_space(6.0);
             if ui
                 .add_enabled(
-                    self.receiver.is_none(),
+                    self.can_start_operation(),
                     egui::Button::new(if vapor_installer::standalone::active_version()
                         .ok()
                         .flatten()
@@ -411,7 +430,7 @@ impl InstallerApp {
             }
             if ui
                 .add_enabled(
-                    self.receiver.is_none()
+                    self.can_start_operation()
                         && vapor_installer::standalone::active_version()
                             .ok()
                             .flatten()
@@ -424,7 +443,7 @@ impl InstallerApp {
             }
             if ui
                 .add_enabled(
-                    self.receiver.is_none()
+                    self.can_start_operation()
                         && vapor_installer::standalone::active_version()
                             .ok()
                             .flatten()
@@ -446,7 +465,7 @@ impl InstallerApp {
             if self.standalone_bootstrap || self.installation.is_none() {
                 if ui
                     .add_enabled(
-                        self.receiver.is_none(),
+                        self.can_start_operation(),
                         egui::Button::new("Erase all Vapor data…"),
                     )
                     .clicked()
@@ -526,7 +545,7 @@ impl InstallerApp {
             ui.horizontal_wrapped(|ui| {
                 if ui
                     .add_enabled(
-                        self.receiver.is_none() && self.installation.is_some(),
+                        self.can_start_operation() && self.installation.is_some(),
                         egui::Button::new("Set up Vapor"),
                     )
                     .clicked()
@@ -535,7 +554,7 @@ impl InstallerApp {
                 }
                 if ui
                     .add_enabled(
-                        self.receiver.is_none() && self.installation.is_some(),
+                        self.can_start_operation() && self.installation.is_some(),
                         egui::Button::new("Repair installation"),
                     )
                     .clicked()
@@ -544,7 +563,7 @@ impl InstallerApp {
                 }
                 if ui
                     .add_enabled(
-                        self.receiver.is_none() && self.installation.is_some(),
+                        self.can_start_operation() && self.installation.is_some(),
                         egui::Button::new("Check health"),
                     )
                     .clicked()
@@ -562,7 +581,7 @@ impl InstallerApp {
                     ui.horizontal_wrapped(|ui| {
                         if ui
                             .add_enabled(
-                                self.receiver.is_none() && self.installation.is_some(),
+                                self.can_start_operation() && self.installation.is_some(),
                                 egui::Button::new("Uninstall Vapor"),
                             )
                             .clicked()
@@ -571,7 +590,7 @@ impl InstallerApp {
                         }
                         if ui
                             .add_enabled(
-                                self.receiver.is_none() && self.installation.is_some(),
+                                self.can_start_operation() && self.installation.is_some(),
                                 egui::Button::new("Erase all Vapor data…"),
                             )
                             .clicked()
@@ -580,6 +599,24 @@ impl InstallerApp {
                         }
                     });
                 });
+        });
+    }
+
+    fn start_rustrover_sync(&mut self) {
+        let Some(installation) = self.installation.clone() else {
+            return;
+        };
+        if self.ide_receiver.is_some() {
+            return;
+        }
+        let (sender, receiver) = mpsc::channel();
+        self.ide_receiver = Some(receiver);
+        self.ide_last_check = Some(Instant::now());
+        self.ide_error = None;
+        thread::spawn(move || {
+            let _ = sender.send(vapor_installer::sync_rustrover_for_installation(
+                &installation,
+            ));
         });
     }
 
@@ -598,7 +635,7 @@ impl InstallerApp {
                         .unwrap_or("Vapor could not read this installation's role."),
                 );
                 if ui
-                    .add_enabled(self.receiver.is_none(), egui::Button::new("Try again"))
+                    .add_enabled(self.can_start_operation(), egui::Button::new("Try again"))
                     .clicked()
                 {
                     self.refresh_role();
@@ -613,7 +650,7 @@ impl InstallerApp {
                 );
             }
             ui.strong(format!("Current role: {current}"));
-            ui.add_enabled_ui(self.receiver.is_none(), |ui| {
+            ui.add_enabled_ui(self.can_start_operation(), |ui| {
                 egui::ComboBox::from_id_salt("installer-role-target")
                     .selected_text(self.selected_role.display_name())
                     .show_ui(ui, |ui| {
@@ -634,7 +671,7 @@ impl InstallerApp {
             };
             if ui
                 .add_enabled(
-                    self.receiver.is_none() && changing,
+                    self.can_start_operation() && changing,
                     egui::Button::new(if changing {
                         action.to_owned()
                     } else {
@@ -649,9 +686,33 @@ impl InstallerApp {
             if current == vapor_core::VaporRole::Developer {
                 ui.add_space(6.0);
                 ui.strong("Developer tools");
+                ui.label("Vapor checks registered Cargo workspaces while this Installer is open. RustRover reloads new crates inside an attached Cargo workspace itself.");
+                if let Some(status) = &self.ide_status {
+                    ui.label(vapor_installer::format_rustrover_status(status));
+                } else if let Some(error) = &self.ide_error {
+                    ui.colored_label(egui::Color32::YELLOW, format!("RustRover status unavailable: {error}"));
+                } else {
+                    ui.label("Checking RustRover project configuration…");
+                }
+                if let Some(message) = &self.ide_sync_message {
+                    ui.label(message);
+                }
                 if ui
                     .add_enabled(
-                        self.receiver.is_none(),
+                        self.can_start_operation(),
+                        egui::Button::new(if self.ide_receiver.is_some() {
+                            "Syncing RustRover…"
+                        } else {
+                            "Sync RustRover projects"
+                        }),
+                    )
+                    .clicked()
+                {
+                    self.start_rustrover_sync();
+                }
+                if ui
+                    .add_enabled(
+                        self.can_start_operation(),
                         egui::Button::new("Remove Developer tools…"),
                     )
                     .clicked()
@@ -689,7 +750,7 @@ impl InstallerApp {
                 && !self.role.developer_tools_ready()
                 && ui
                     .add_enabled(
-                        self.receiver.is_none(),
+                        self.can_start_operation(),
                         egui::Button::new("Repair Developer setup"),
                     )
                     .clicked()
@@ -702,6 +763,10 @@ impl InstallerApp {
 
 fn parsed_installation_role(snapshot: &InstallationRoleSnapshot) -> Option<vapor_core::VaporRole> {
     snapshot.role.parse().ok()
+}
+
+fn rustrover_refresh_due(last_check: Option<Instant>, now: Instant) -> bool {
+    last_check.is_none_or(|last| now.duration_since(last) >= Duration::from_secs(15))
 }
 
 fn role_description(role: vapor_core::VaporRole) -> &'static str {
@@ -919,6 +984,36 @@ impl eframe::App for InstallerApp {
                 Err(error) => self.status = error,
             }
         }
+        if let Some(result) = self
+            .ide_receiver
+            .as_ref()
+            .and_then(|receiver| receiver.try_recv().ok())
+        {
+            self.ide_receiver = None;
+            match result {
+                Ok(report) => {
+                    self.ide_sync_message = report.reload_required.then(|| {
+                        format!(
+                            "Updated {} RustRover file(s); reload the project in RustRover.",
+                            report.changed_files.len()
+                        )
+                    });
+                    self.ide_status = Some(report.status);
+                    self.ide_error = None;
+                }
+                Err(error) => self.ide_error = Some(error),
+            }
+        }
+        let role_panel_visible = !self.standalone_bootstrap
+            && matches!(self.page, InstallerPage::Overview | InstallerPage::Role)
+            && parsed_installation_role(&self.role) == Some(vapor_core::VaporRole::Developer);
+        if role_panel_visible
+            && self.ide_receiver.is_none()
+            && self.receiver.is_none()
+            && rustrover_refresh_due(self.ide_last_check, Instant::now())
+        {
+            self.start_rustrover_sync();
+        }
         egui::Panel::top("installer-navigation").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.heading(if self.standalone_bootstrap {
@@ -1098,9 +1193,11 @@ impl eframe::App for InstallerApp {
                     });
                 });
         }
-        if self.receiver.is_some() {
+        if self.receiver.is_some() || self.ide_receiver.is_some() {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(100));
+        } else if role_panel_visible && self.receiver.is_none() {
+            ui.ctx().request_repaint_after(Duration::from_secs(15));
         }
     }
 }
@@ -1109,8 +1206,9 @@ impl eframe::App for InstallerApp {
 mod tests {
     use super::{
         InstallerApp, parsed_installation_role, resolve_service_path, role_description,
-        sync_role_selection,
+        rustrover_refresh_due, sync_role_selection,
     };
+    use std::time::{Duration, Instant};
     use vapor_client_protocol::InstallationRoleSnapshot;
 
     #[test]
@@ -1211,5 +1309,30 @@ mod tests {
         assert!(error.contains("Vapor Client service is missing beside the running app"));
         assert!(error.contains("bin"));
         assert!(error.contains("test-target"));
+    }
+
+    #[test]
+    fn rustrover_refresh_is_immediate_then_runs_every_fifteen_seconds() {
+        let now = Instant::now();
+        assert!(rustrover_refresh_due(None, now));
+        assert!(!rustrover_refresh_due(
+            Some(now),
+            now + Duration::from_secs(14)
+        ));
+        assert!(rustrover_refresh_due(
+            Some(now),
+            now + Duration::from_secs(15)
+        ));
+    }
+
+    #[test]
+    fn other_installer_operations_wait_for_rustrover_sync_to_finish() {
+        let mut app = InstallerApp::new_standalone_bootstrap();
+        assert!(app.can_start_operation());
+
+        let (_sender, receiver) = std::sync::mpsc::channel();
+        app.ide_receiver = Some(receiver);
+
+        assert!(!app.can_start_operation());
     }
 }

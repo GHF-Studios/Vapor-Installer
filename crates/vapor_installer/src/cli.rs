@@ -94,6 +94,8 @@ pub fn help_text() -> String {
         "  vapor-installer superworkspace create [--path PATH] [--app-root PATH] [--dry-run]",
         "  vapor-installer source status --super-workspace PATH [--app-root PATH]",
         "  vapor-installer source clone SOURCE_NAME [--super-workspace PATH] [--revision COMMIT] [--app-root PATH] [--dry-run]",
+        "  vapor-installer ide status [--app-root PATH]",
+        "  vapor-installer ide sync [--app-root PATH]",
         "  vapor-installer ide repair [--super-workspace PATH] [--app-root PATH]",
         "  vapor-installer ide patch-rustrover [--super-workspace PATH] [--app-root PATH] (compatibility alias)",
         "  vapor-installer ide run --workflow WORKFLOW --super-workspace PATH [--app-root PATH]",
@@ -408,6 +410,9 @@ fn run_dev_env(mut args: Vec<String>, quiet: bool) -> Result<(), String> {
     match command.as_str() {
         "status" => {
             let options = parse_options(args)?;
+            if options.dry_run {
+                return Err("ide status is read-only and does not accept --dry-run".to_owned());
+            }
             script_bridge::developer_status(options.app_root.as_deref(), quiet)
         }
         "install" => run_tool(ToolScript::SetupDevelopment, parse_options(args)?, quiet),
@@ -502,9 +507,46 @@ fn run_source(mut args: Vec<String>) -> Result<(), String> {
 
 fn run_ide(mut args: Vec<String>) -> Result<(), String> {
     let Some(command) = take_subcommand(&mut args) else {
-        return Err("missing ide subcommand: repair or run".to_owned());
+        return Err("missing ide subcommand: status, sync, repair, or run".to_owned());
     };
     match command.as_str() {
+        "status" => {
+            let options = parse_options(args)?;
+            let installation = match options.app_root {
+                Some(root) => vapor_core::VaporInstallation::from_explicit_root(root),
+                None => vapor_core::VaporInstallation::discover(),
+            }
+            .map_err(|error| error.to_string())?;
+            let status = crate::rustrover_status_for_installation(&installation)?;
+            println!("{}", crate::format_rustrover_status(&status));
+            Ok(())
+        }
+        "sync" => {
+            let options = parse_options(args)?;
+            if options.dry_run {
+                return Err(
+                    "ide sync does not support --dry-run; use ide status to inspect first"
+                        .to_owned(),
+                );
+            }
+            let installation = match options.app_root {
+                Some(root) => vapor_core::VaporInstallation::from_explicit_root(root),
+                None => vapor_core::VaporInstallation::discover(),
+            }
+            .map_err(|error| error.to_string())?;
+            let report = crate::sync_rustrover_for_installation(&installation)?;
+            println!("{}", crate::format_rustrover_status(&report.status));
+            if !report.reload_required {
+                println!("No generated RustRover files needed changes.");
+            } else {
+                println!("Updated {} generated file(s):", report.changed_files.len());
+                for path in report.changed_files {
+                    println!("  {}", path.display());
+                }
+                println!("Reopen or reload the project in RustRover to apply the changes.");
+            }
+            Ok(())
+        }
         "repair" | "patch-rustrover" => {
             let options = parse_workspace_options(args)?;
             reject_positionals(&options.positionals, "ide repair")?;
@@ -686,4 +728,25 @@ fn reject_positionals(positionals: &[String], command: &str) -> Result<(), Strin
 
 fn print_help() {
     println!("{}", help_text());
+}
+
+#[cfg(test)]
+mod ide_command_tests {
+    use super::{help_text, run_ide};
+
+    #[test]
+    fn ide_help_exposes_status_sync_and_repair() {
+        let help = help_text();
+        assert!(help.contains("vapor-installer ide status"));
+        assert!(help.contains("vapor-installer ide sync"));
+        assert!(help.contains("vapor-installer ide repair"));
+    }
+
+    #[test]
+    fn ide_requires_an_explicit_operation() {
+        assert_eq!(
+            run_ide(Vec::new()).unwrap_err(),
+            "missing ide subcommand: status, sync, repair, or run"
+        );
+    }
 }
