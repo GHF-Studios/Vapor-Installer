@@ -102,11 +102,11 @@ canonical `~/Vapor` source home.
 The signed standalone product lifecycle has one Installer owner:
 
 ```text
-vapor-installer app install [--channel stable]
-vapor-installer app update [--channel stable]
+vapor-installer app install [--channel stable] [--bundle PATH]
+vapor-installer app update [--channel stable] [--bundle PATH]
+vapor-installer app repair [--bundle PATH]
 vapor-installer app versions
 vapor-installer app activate VERSION
-vapor-installer app repair
 vapor-installer app uninstall --confirm
 vapor-installer app erase-all [--confirm]
 ```

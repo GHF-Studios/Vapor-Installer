@@ -19,6 +19,12 @@ struct WorkspaceOptions {
     positionals: Vec<String>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ReleaseSource {
+    Channel(String),
+    Bundle(PathBuf),
+}
+
 /// Run the installer shim using process arguments from the current environment.
 ///
 /// # Errors
@@ -28,6 +34,7 @@ struct WorkspaceOptions {
 pub fn run_from_env() -> Result<(), String> {
     let mut args = env::args().skip(1).collect::<Vec<_>>();
     let quiet = remove_flag(&mut args, "--quiet");
+    let handoff_worker = remove_flag(&mut args, "--handoff-worker");
     if args.is_empty() {
         print_help();
         println!();
@@ -44,7 +51,7 @@ pub fn run_from_env() -> Result<(), String> {
             let options = parse_options(args)?;
             script_bridge::developer_status(options.app_root.as_deref(), quiet)
         }
-        "app" => run_standalone_app(args),
+        "app" => run_standalone_app(args, handoff_worker),
         "install" => install(parse_options(args)?),
         "repair" => repair(parse_options(args)?),
         "uninstall" => uninstall(parse_options(args)?),
@@ -73,9 +80,9 @@ pub fn help_text() -> String {
         "",
         "Usage",
         "  vapor-installer status [--app-root PATH]",
-        "  vapor-installer app install [--channel CHANNEL]",
-        "  vapor-installer app update [--channel CHANNEL]",
-        "  vapor-installer app repair",
+        "  vapor-installer app install [--channel CHANNEL | --bundle DIRECTORY]",
+        "  vapor-installer app update [--channel CHANNEL | --bundle DIRECTORY]",
+        "  vapor-installer app repair [--bundle DIRECTORY]",
         "  vapor-installer app versions",
         "  vapor-installer app activate VERSION",
         "  vapor-installer app uninstall --confirm",
@@ -173,13 +180,20 @@ fn run_role(args: Vec<String>) -> Result<(), String> {
     }
 }
 
-fn run_standalone_app(mut args: Vec<String>) -> Result<(), String> {
+fn run_standalone_app(mut args: Vec<String>, handoff_worker: bool) -> Result<(), String> {
     let command = take_subcommand(&mut args)
         .ok_or_else(|| "usage: vapor-installer app <install|update|repair|versions|activate|uninstall|erase-all>".to_owned())?;
     match command.as_str() {
         "install" | "update" => {
-            let channel = parse_channel(args)?;
-            let report = crate::standalone::install_latest(&channel)?;
+            if handoff_worker {
+                return Err(
+                    "--handoff-worker is only valid for app repair or app uninstall".to_owned(),
+                );
+            }
+            let report = match parse_release_source(args)? {
+                ReleaseSource::Channel(channel) => crate::standalone::install_latest(&channel)?,
+                ReleaseSource::Bundle(path) => crate::standalone::install_bundle(&path)?,
+            };
             println!(
                 "Vapor {} is active from {} ({} / {}).{}",
                 report.version,
@@ -195,17 +209,32 @@ fn run_standalone_app(mut args: Vec<String>) -> Result<(), String> {
             Ok(())
         }
         "repair" => {
-            reject_positionals(&args, "app repair")?;
-            if let Some(log) = crate::standalone::schedule_maintenance_handoff(
-                crate::standalone::StandaloneMaintenanceAction::Repair,
-            )? {
-                println!(
-                    "Repair will finish after this Vapor process closes. Result log: {}",
-                    log.display()
-                );
-                return Ok(());
+            let source = parse_release_source(args)?;
+            if let ReleaseSource::Channel(channel) = &source {
+                if channel != "stable" {
+                    return Err("app repair only supports the stable release channel".to_owned());
+                }
             }
-            let report = crate::standalone::repair_latest()?;
+            if !handoff_worker {
+                let bundle = match &source {
+                    ReleaseSource::Bundle(path) => Some(path.as_path()),
+                    ReleaseSource::Channel(_) => None,
+                };
+                if let Some(log) = crate::standalone::schedule_maintenance_handoff(
+                    crate::standalone::StandaloneMaintenanceAction::Repair,
+                    bundle,
+                )? {
+                    println!(
+                        "Repair will finish after this Vapor process closes. Result log: {}",
+                        log.display()
+                    );
+                    return Ok(());
+                }
+            }
+            let report = match source {
+                ReleaseSource::Channel(_) => crate::standalone::repair_latest()?,
+                ReleaseSource::Bundle(path) => crate::standalone::repair_bundle(&path)?,
+            };
             println!(
                 "Vapor {} was repaired and activated at {}.",
                 report.version,
@@ -242,11 +271,25 @@ fn run_standalone_app(mut args: Vec<String>) -> Result<(), String> {
             Ok(())
         }
         "uninstall" => {
+            if handoff_worker {
+                if args.as_slice() != ["--confirm"] {
+                    return Err("maintenance worker uninstall requires --confirm".to_owned());
+                }
+                let preserved = crate::standalone::uninstall_app()?;
+                println!(
+                    "Vapor program versions and shell integration were removed. User data and source were preserved."
+                );
+                for path in preserved {
+                    println!("Preserved unrecognized app entry: {}", path.display());
+                }
+                return Ok(());
+            }
             if args.as_slice() != ["--confirm"] {
                 return Err("No data was removed. Repeat `vapor-installer app uninstall --confirm` to remove Vapor's installed program versions while preserving user data and source.".to_owned());
             }
             if let Some(log) = crate::standalone::schedule_maintenance_handoff(
                 crate::standalone::StandaloneMaintenanceAction::Uninstall,
+                None,
             )? {
                 println!(
                     "Removal will finish after this Vapor process closes. Result log: {}",
@@ -270,20 +313,45 @@ fn run_standalone_app(mut args: Vec<String>) -> Result<(), String> {
     }
 }
 
-fn parse_channel(args: Vec<String>) -> Result<String, String> {
-    let mut channel = "stable".to_owned();
+fn parse_release_source(args: Vec<String>) -> Result<ReleaseSource, String> {
+    let mut channel = None;
+    let mut bundle = None;
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--channel" => {
-                channel = iter
+                if channel.is_some() {
+                    return Err("--channel may only be specified once".to_owned());
+                }
+                let value = iter
                     .next()
                     .ok_or_else(|| "--channel requires a name".to_owned())?;
+                if value.starts_with("--") || value.is_empty() {
+                    return Err("--channel requires a name".to_owned());
+                }
+                channel = Some(value);
             }
-            other => return Err(format!("unknown app install option '{other}'")),
+            "--bundle" => {
+                if bundle.is_some() {
+                    return Err("--bundle may only be specified once".to_owned());
+                }
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "--bundle requires a directory".to_owned())?;
+                if value.starts_with("--") || value.is_empty() {
+                    return Err("--bundle requires a directory".to_owned());
+                }
+                bundle = Some(PathBuf::from(value));
+            }
+            other => return Err(format!("unknown standalone release option '{other}'")),
         }
     }
-    Ok(channel)
+    match (channel, bundle) {
+        (Some(_), Some(_)) => Err("choose either --channel or --bundle, not both".to_owned()),
+        (Some(channel), None) => Ok(ReleaseSource::Channel(channel)),
+        (None, Some(bundle)) => Ok(ReleaseSource::Bundle(bundle)),
+        (None, None) => Ok(ReleaseSource::Channel("stable".to_owned())),
+    }
 }
 
 fn erase_all(args: Vec<String>) -> Result<(), String> {
@@ -741,11 +809,14 @@ fn print_help() {
 
 #[cfg(test)]
 mod ide_command_tests {
-    use super::{help_text, run_ide};
+    use super::{ReleaseSource, help_text, parse_release_source, run_ide};
+    use std::path::PathBuf;
 
     #[test]
     fn ide_help_exposes_status_sync_and_repair() {
         let help = help_text();
+        assert!(help.contains("app install [--channel CHANNEL | --bundle DIRECTORY]"));
+        assert!(help.contains("app repair [--bundle DIRECTORY]"));
         assert!(help.contains("vapor-installer ide status"));
         assert!(help.contains("vapor-installer ide sync"));
         assert!(help.contains("vapor-installer ide repair"));
@@ -756,6 +827,68 @@ mod ide_command_tests {
         assert_eq!(
             run_ide(Vec::new()).unwrap_err(),
             "missing ide subcommand: status, sync, repair, or run"
+        );
+    }
+
+    #[test]
+    fn standalone_release_install_defaults_to_the_stable_feed() {
+        assert_eq!(
+            parse_release_source(Vec::new()).expect("parse default source"),
+            ReleaseSource::Channel("stable".to_owned())
+        );
+    }
+
+    #[test]
+    fn standalone_release_install_accepts_an_explicit_local_bundle() {
+        assert_eq!(
+            parse_release_source(vec![
+                "--bundle".to_owned(),
+                "/tmp/signed-release".to_owned()
+            ])
+            .expect("parse local bundle"),
+            ReleaseSource::Bundle(PathBuf::from("/tmp/signed-release"))
+        );
+    }
+
+    #[test]
+    fn standalone_release_install_rejects_mixed_feed_and_bundle_sources() {
+        assert!(
+            parse_release_source(vec![
+                "--channel".to_owned(),
+                "stable".to_owned(),
+                "--bundle".to_owned(),
+                "/tmp/signed-release".to_owned(),
+            ])
+            .unwrap_err()
+            .contains("choose either --channel or --bundle")
+        );
+    }
+
+    #[test]
+    fn standalone_release_install_rejects_repeated_sources_and_missing_values() {
+        assert_eq!(
+            parse_release_source(vec![
+                "--channel".to_owned(),
+                "stable".to_owned(),
+                "--channel".to_owned(),
+                "preview".to_owned(),
+            ])
+            .unwrap_err(),
+            "--channel may only be specified once"
+        );
+        assert_eq!(
+            parse_release_source(vec![
+                "--bundle".to_owned(),
+                "/tmp/a".to_owned(),
+                "--bundle".to_owned(),
+                "/tmp/b".to_owned(),
+            ])
+            .unwrap_err(),
+            "--bundle may only be specified once"
+        );
+        assert_eq!(
+            parse_release_source(vec!["--bundle".to_owned(), "--channel".to_owned()]).unwrap_err(),
+            "--bundle requires a directory"
         );
     }
 }

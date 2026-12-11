@@ -54,44 +54,68 @@ pub struct InstallReport {
 
 /// Install the latest signed release for this platform and activate it.
 pub fn install_latest(channel: &str) -> Result<InstallReport, String> {
-    install_latest_inner(channel, false)
+    install_latest_inner(channel, false, None)
+}
+
+/// Install an authenticated stable release from a local immutable bundle.
+pub fn install_bundle(bundle: &Path) -> Result<InstallReport, String> {
+    install_latest_inner("stable", false, Some(bundle))
 }
 
 pub fn repair_latest() -> Result<InstallReport, String> {
     ensure_maintenance_is_outside_release()?;
-    install_latest_inner("stable", true)
+    install_latest_inner("stable", true, None)
 }
 
-fn install_latest_inner(channel: &str, force_repair: bool) -> Result<InstallReport, String> {
+/// Repair from the exact authenticated stable bundle selected by the caller.
+pub fn repair_bundle(bundle: &Path) -> Result<InstallReport, String> {
+    ensure_maintenance_is_outside_release()?;
+    install_latest_inner("stable", true, Some(bundle))
+}
+
+fn install_latest_inner(
+    channel: &str,
+    force_repair: bool,
+    local_bundle: Option<&Path>,
+) -> Result<InstallReport, String> {
     if !safe_segment(channel) {
         return Err("release channel must be a safe ASCII path segment".to_owned());
     }
     let platform = current_platform_id().ok_or_else(|| {
         "standalone Vapor is not released for this OS and architecture".to_owned()
     })?;
+    let updater_version =
+        Version::parse(env!("CARGO_PKG_VERSION")).expect("package version is valid SemVer");
+    let (manifest, client) = if let Some(bundle) = local_bundle {
+        let manifest = verify_local_bundle(bundle, channel, platform, &updater_version)?;
+        (manifest, None)
+    } else {
+        let client = Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(30 * 60))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|error| format!("could not initialize secure release transport: {error}"))?;
+        let feed =
+            format!("{RELEASE_ORIGIN}/api/updates/v1/vapor/{channel}/{platform}/latest.json");
+        let manifest_bytes = get_bounded(&client, &feed, MAX_MANIFEST_BYTES)?;
+        let signature_text = get_bounded(&client, &format!("{feed}.sig"), MAX_SIGNATURE_BYTES)?;
+        let signature_text = std::str::from_utf8(&signature_text)
+            .map_err(|_| "Artifact returned a non-text manifest signature".to_owned())?;
+        let manifest = verify_manifest(
+            &manifest_bytes,
+            signature_text,
+            channel,
+            platform,
+            &updater_version,
+        )
+        .map_err(|error| format!("release manifest was rejected: {error}"))?;
+        (manifest, Some(client))
+    };
+
     let layout = StandaloneProductLayout::discover()
         .ok_or_else(|| "could not determine Vapor's canonical user-data location".to_owned())?;
     ensure_product_root(&layout)?;
-
-    let client = Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(30 * 60))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|error| format!("could not initialize secure release transport: {error}"))?;
-    let feed = format!("{RELEASE_ORIGIN}/api/updates/v1/vapor/{channel}/{platform}/latest.json");
-    let manifest_bytes = get_bounded(&client, &feed, MAX_MANIFEST_BYTES)?;
-    let signature_text = get_bounded(&client, &format!("{feed}.sig"), MAX_SIGNATURE_BYTES)?;
-    let signature_text = std::str::from_utf8(&signature_text)
-        .map_err(|_| "Artifact returned a non-text manifest signature".to_owned())?;
-    let manifest = verify_manifest(
-        &manifest_bytes,
-        signature_text,
-        channel,
-        platform,
-        &Version::parse(env!("CARGO_PKG_VERSION")).expect("package version is valid SemVer"),
-    )
-    .map_err(|error| format!("release manifest was rejected: {error}"))?;
 
     let previous_version = layout.active_version().map_err(|error| error.to_string())?;
     let release_root = layout
@@ -134,7 +158,15 @@ fn install_latest_inner(channel: &str, force_repair: bool) -> Result<InstallRepo
 
     let scratch = StageDirectory::create(&layout, &manifest.version.to_string())?;
     let archive_path = scratch.path().join("release.tar.gz");
-    download_artifact(&client, &manifest, &archive_path)?;
+    if let Some(bundle) = local_bundle {
+        copy_verified_bundle_archive(bundle, &archive_path, &manifest)?;
+    } else {
+        download_artifact(
+            client.as_ref().expect("online release has a client"),
+            &manifest,
+            &archive_path,
+        )?;
+    }
     let payload_path = scratch.path().join("payload");
     fs::create_dir(&payload_path).map_err(|error| {
         format!("could not create release extraction staging directory: {error}")
@@ -348,14 +380,16 @@ pub fn uninstall_app() -> Result<Vec<PathBuf>, String> {
 /// existing signed repair and state-preserving uninstall implementations.
 pub fn schedule_maintenance_handoff(
     action: StandaloneMaintenanceAction,
+    bundle: Option<&Path>,
 ) -> Result<Option<PathBuf>, String> {
     #[cfg(windows)]
     {
-        schedule_windows_maintenance_handoff(action)
+        schedule_windows_maintenance_handoff(action, bundle)
     }
     #[cfg(not(windows))]
     {
         let _ = action;
+        let _ = bundle;
         Ok(None)
     }
 }
@@ -379,9 +413,11 @@ fn ensure_maintenance_is_outside_release() -> Result<(), String> {
 #[cfg(windows)]
 fn schedule_windows_maintenance_handoff(
     action: StandaloneMaintenanceAction,
+    bundle: Option<&Path>,
 ) -> Result<Option<PathBuf>, String> {
     use std::os::windows::process::CommandExt;
 
+    let bundle = absolute_bundle_path(bundle)?;
     let user_data_root = vapor_product_layout::user_data_root()
         .ok_or_else(|| "could not determine Vapor's canonical user-data location".to_owned())?;
     let layout = StandaloneProductLayout::from_user_data_root(user_data_root.clone());
@@ -424,6 +460,7 @@ fn schedule_windows_maintenance_handoff(
             &stage,
             &log_path,
             &user_data_root,
+            bundle.as_deref(),
         );
         fs::write(&script_path, script)
             .map_err(|error| format!("could not stage the maintenance handoff: {error}"))?;
@@ -480,6 +517,25 @@ fn schedule_windows_maintenance_handoff(
     result
 }
 
+#[cfg(any(windows, test))]
+fn absolute_bundle_path(bundle: Option<&Path>) -> Result<Option<PathBuf>, String> {
+    bundle
+        .map(|path| {
+            if path.is_absolute() {
+                Ok(path.to_path_buf())
+            } else {
+                std::env::current_dir()
+                    .map(|current_dir| current_dir.join(path))
+                    .map_err(|error| {
+                        format!(
+                            "could not resolve the current directory for the signed release bundle: {error}"
+                        )
+                    })
+            }
+        })
+        .transpose()
+}
+
 #[cfg(windows)]
 fn create_maintenance_handoff_directory(
     temp_root: &Path,
@@ -526,6 +582,7 @@ fn windows_maintenance_script(
     stage: &Path,
     log: &Path,
     user_data_root: &Path,
+    bundle: Option<&Path>,
 ) -> String {
     format!(
         r#"$ErrorActionPreference = 'Stop'
@@ -535,6 +592,7 @@ $operation = {operation}
 $ready = {ready}
 $stage = {stage}
 $log = {log}
+$bundle = {bundle}
 $exitCode = 1
 try {{
     $parent = [Diagnostics.Process]::GetProcessById($parentId)
@@ -544,6 +602,7 @@ try {{
     $env:VAPOR_HOME = $null
     $env:VAPOR_USER_DATA_ROOT = {user_data_root}
     $arguments = @($operation, '--handoff-worker')
+    if ($operation -eq 'repair' -and $bundle) {{ $arguments += @('--bundle', $bundle) }}
     if ($operation -eq 'uninstall') {{ $arguments += '--confirm' }}
     & $helper @arguments 2>&1 | ForEach-Object {{
         [IO.File]::AppendAllText($log, "$_`r`n", [Text.UTF8Encoding]::new($false))
@@ -565,6 +624,9 @@ exit $exitCode
         stage = powershell_literal(&stage.to_string_lossy()),
         log = powershell_literal(&log.to_string_lossy()),
         user_data_root = powershell_literal(&user_data_root.to_string_lossy()),
+        bundle = bundle
+            .map(|path| powershell_literal(&path.to_string_lossy()))
+            .unwrap_or_else(|| "$null".to_owned()),
     )
 }
 
@@ -779,6 +841,115 @@ fn download_artifact(
         &manifest.artifact,
     )
     .map_err(|error| format!("release archive failed integrity verification: {error}"))
+}
+
+fn verify_local_bundle(
+    bundle: &Path,
+    channel: &str,
+    platform: &str,
+    updater_version: &Version,
+) -> Result<VerifiedReleaseManifest, String> {
+    let metadata = fs::symlink_metadata(bundle)
+        .map_err(|error| format!("could not inspect signed release bundle: {error}"))?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err("signed release bundle must be a real directory".to_owned());
+    }
+
+    let manifest_path = bundle.join("manifest.json");
+    let signature_path = bundle.join("manifest.json.sig");
+    let archive_path = bundle.join("vapor.tar.gz");
+    let manifest_bytes = read_regular_bundle_file(&manifest_path, MAX_MANIFEST_BYTES)?;
+    let signature_bytes = read_regular_bundle_file(&signature_path, MAX_SIGNATURE_BYTES)?;
+    let signature_text = std::str::from_utf8(&signature_bytes)
+        .map_err(|_| "release bundle signature is not lowercase hexadecimal text".to_owned())?;
+    let manifest = verify_manifest(
+        &manifest_bytes,
+        signature_text,
+        channel,
+        platform,
+        updater_version,
+    )
+    .map_err(|error| format!("release bundle manifest was rejected: {error}"))?;
+    let archive_metadata = fs::symlink_metadata(&archive_path)
+        .map_err(|error| format!("could not inspect signed release archive: {error}"))?;
+    if archive_metadata.file_type().is_symlink() || !archive_metadata.is_file() {
+        return Err("signed release archive must be a regular file".to_owned());
+    }
+    verify_artifact(
+        File::open(&archive_path)
+            .map_err(|error| format!("could not open signed release archive: {error}"))?,
+        &manifest.artifact,
+    )
+    .map_err(|error| format!("release archive failed integrity verification: {error}"))?;
+    Ok(manifest)
+}
+
+fn read_regular_bundle_file(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
+    let metadata = fs::symlink_metadata(path).map_err(|error| {
+        format!(
+            "could not inspect release bundle file {}: {error}",
+            path.display()
+        )
+    })?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(format!(
+            "release bundle entry is not a regular file: {}",
+            path.display()
+        ));
+    }
+    if metadata.len() > limit {
+        return Err(format!(
+            "release bundle entry exceeds the {limit}-byte limit"
+        ));
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    File::open(path)
+        .and_then(|file| file.take(limit.saturating_add(1)).read_to_end(&mut bytes))
+        .map_err(|error| format!("could not read release bundle entry: {error}"))?;
+    if bytes.len() as u64 > limit {
+        return Err(format!(
+            "release bundle entry exceeds the {limit}-byte limit"
+        ));
+    }
+    Ok(bytes)
+}
+
+fn copy_verified_bundle_archive(
+    bundle: &Path,
+    destination: &Path,
+    manifest: &VerifiedReleaseManifest,
+) -> Result<(), String> {
+    let source = bundle.join("vapor.tar.gz");
+    let metadata = fs::symlink_metadata(&source)
+        .map_err(|error| format!("could not inspect signed release archive: {error}"))?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err("signed release archive must be a regular file".to_owned());
+    }
+    let input = File::open(&source)
+        .map_err(|error| format!("could not open signed release archive: {error}"))?;
+    let mut output = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)
+        .map_err(|error| format!("could not create staged release archive: {error}"))?;
+    let copied = io::copy(
+        &mut input.take(manifest.artifact.size.saturating_add(1)),
+        &mut output,
+    )
+    .map_err(|error| format!("could not stage signed release archive: {error}"))?;
+    output
+        .flush()
+        .and_then(|_| output.sync_all())
+        .map_err(|error| format!("could not flush staged release archive: {error}"))?;
+    if copied != manifest.artifact.size {
+        return Err("staged release size does not match the signed manifest".to_owned());
+    }
+    verify_artifact(
+        File::open(destination)
+            .map_err(|error| format!("could not reopen staged release archive: {error}"))?,
+        &manifest.artifact,
+    )
+    .map_err(|error| format!("staged release archive failed integrity verification: {error}"))
 }
 
 fn successful_response(
@@ -1168,9 +1339,10 @@ impl Drop for StageDirectory {
 #[cfg(test)]
 mod tests {
     use super::{
-        StandaloneMaintenanceAction, managed_release_bin_for_executable, powershell_literal,
-        windows_maintenance_script,
+        StandaloneMaintenanceAction, absolute_bundle_path, managed_release_bin_for_executable,
+        powershell_literal, verify_local_bundle, windows_maintenance_script,
     };
+    use semver::Version;
     use std::fs;
     use std::path::Path;
 
@@ -1213,6 +1385,7 @@ mod tests {
             Path::new("C:\\Temp\\vapor"),
             Path::new("C:\\Users\\test\\Vapor\\user-data\\logs\\maintenance.log"),
             Path::new("C:\\Users\\test\\Vapor\\user-data"),
+            None,
         );
 
         assert!(script.contains("[Diagnostics.Process]::GetProcessById($parentId)"));
@@ -1223,6 +1396,70 @@ mod tests {
         assert!(script.contains("$env:VAPOR_USER_DATA_ROOT = 'C:\\Users\\test\\Vapor\\user-data'"));
         assert!(script.contains("[Text.UTF8Encoding]::new($false)"));
         assert!(script.contains("Remove-Item -LiteralPath $stage"));
+    }
+
+    #[test]
+    fn detached_windows_repair_worker_receives_the_selected_signed_bundle() {
+        let script = windows_maintenance_script(
+            42,
+            Path::new("C:\\Temp\\vapor\\vapor-setup.exe"),
+            StandaloneMaintenanceAction::Repair,
+            Path::new("C:\\Temp\\vapor\\worker-ready"),
+            Path::new("C:\\Temp\\vapor"),
+            Path::new("C:\\Temp\\vapor\\maintenance.log"),
+            Path::new("C:\\Users\\test\\Vapor\\user-data"),
+            Some(Path::new("C:\\Temp\\release's bundle")),
+        );
+
+        assert!(script.contains("$arguments = @($operation, '--handoff-worker')"));
+        assert!(script.contains("$arguments += @('--bundle', $bundle)"));
+        assert!(script.contains("$bundle = 'C:\\Temp\\release''s bundle'"));
+    }
+
+    #[test]
+    fn relative_repair_bundle_is_resolved_before_the_worker_changes_directory() {
+        let bundle = Path::new("release-bundle");
+        let resolved = absolute_bundle_path(Some(bundle))
+            .expect("resolve relative bundle")
+            .expect("selected bundle");
+
+        assert!(resolved.is_absolute());
+        assert_eq!(resolved, std::env::current_dir().unwrap().join(bundle));
+    }
+
+    #[test]
+    fn local_bundle_rejects_non_directories_before_creating_install_state() {
+        let root = std::env::temp_dir().join(format!(
+            "vapor-release-bundle-test-{}-{}",
+            std::process::id(),
+            NEXT_TEST_ROOT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&root).expect("create bundle fixture");
+        let archive = root.join("not-a-bundle.tar.gz");
+        fs::write(&archive, b"fixture").expect("write non-bundle file");
+
+        let result =
+            verify_local_bundle(&archive, "stable", "linux-x86_64", &Version::new(0, 5, 0));
+
+        assert!(result.unwrap_err().contains("must be a real directory"));
+        assert_eq!(fs::read_dir(&root).expect("inspect fixture").count(), 1);
+        fs::remove_dir_all(root).expect("remove fixture");
+    }
+
+    #[test]
+    fn local_bundle_rejects_missing_signed_metadata() {
+        let root = std::env::temp_dir().join(format!(
+            "vapor-release-bundle-test-{}-{}",
+            std::process::id(),
+            NEXT_TEST_ROOT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&root).expect("create empty bundle fixture");
+
+        let result = verify_local_bundle(&root, "stable", "linux-x86_64", &Version::new(0, 5, 0));
+
+        assert!(result.unwrap_err().contains("manifest.json"));
+        assert_eq!(fs::read_dir(&root).expect("inspect fixture").count(), 0);
+        fs::remove_dir_all(root).expect("remove fixture");
     }
 
     #[test]
