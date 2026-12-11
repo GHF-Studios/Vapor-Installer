@@ -14,30 +14,60 @@ update, or uninstall Vapor; removing Loo-Cast leaves Vapor and its data in place
 The Steam handoff only locates Vapor and passes its own product directory as
 context.
 
-## Per-user path roots
+## Explicit movable root
 
-Vapor keeps the source home separate from managed runtime and build data.
-Source checkouts live under `~/Vapor/sources` on Linux and
-`%USERPROFILE%\Vapor\sources` on Windows. Managed data, including installed
-releases, toolchains, Cargo state, caches, and generated output, defaults to
-`$XDG_DATA_HOME/vapor` when `XDG_DATA_HOME` is absolute, otherwise
-`~/.local/share/vapor`; Windows uses `%LOCALAPPDATA%\Vapor`. An absolute
-`VAPOR_USER_DATA_ROOT` overrides that managed-data location. `XDG_CONFIG_HOME`
-is reserved for configuration that belongs in the XDG config area; it does not
-relocate toolchains or build data.
+Every Vapor-owned persistent and operational file belongs beneath one absolute
+folder explicitly selected at setup. Linux and Windows share these relative
+paths: `apps/vapor/releases`, `bin`, `cache`, `config`, `content`, `data/state`,
+`logs`, `output`, `sources`, `targets`, `tmp`, and `tools`. Cargo and Rustup
+homes, downloaded tool archives, extraction/staging work, and managed compiler
+state also remain under this root; production operations must not silently spill
+them into XDG, LocalAppData, or OS temporary directories.
 
-Existing `~/Vapor/user-data` contents are preserved in place. Setup and repair
-do not migrate or remove that legacy tree.
+The root is recorded by `Vapor-Root.toml`; a running Vapor binary can find it
+above its executable, and managed child processes receive `VAPOR_ROOT`. First
+install requires an absolute selected directory; there is no HOME, XDG,
+LocalAppData, or `~/Vapor` default. For example, a chosen root might be
+`/mnt/storage_alpha/Vapor` on Linux or `E:\Vapor` on Windows. Those are examples,
+not assumed defaults. Setup refuses to adopt an unrelated nonempty directory.
 
-Repair and uninstall operate on Vapor-owned files and machine integration.
-Uninstall preserves the user's `data`, `sources`, `content`, and cache unless
-the user separately chooses to remove them. It never deletes Steam-owned
-product files or a locally installed game.
+The canonical Vapor Superworkspace and Vapor-cloned first-party checkouts live
+under `<root>/sources`. A user may explicitly open an authored project elsewhere;
+that project remains user-owned and is not included in the root's move/restore
+guarantee. Host OS registrations (PATH/profile/registry/desktop links), host
+dependencies, Steam-owned product payloads, and the downloaded setup bootstrap
+remain outside the root by ownership; they are not alternate Vapor data roots.
+Setup writes the selected root path to a small `.vapor-root` locator in the
+user's home so Steam launch scripts on another drive can find it. That file
+contains only the explicit root path, is not a data root, and is validated
+against `Vapor-Root.toml`; a missing or stale locator opens the setup chooser.
+Setup and repair refresh it after the owner selects or confirms a root.
+
+After manually moving the whole Vapor folder, use `app select-root` to verify
+the moved root and refresh only the external launcher locator:
+
+```text
+vapor-installer app select-root --root "/mnt/Big Fat Storage/Vapor"
+```
+
+The Installer GUI exposes the same operation as **Use this existing Vapor
+folder**. Selection does not move or delete files. The previous folder remains
+intact and can be selected again to roll back launcher routing.
+
+The selected root used by the current Linux development installation has not
+been migrated. Existing files are preserved until an explicit copy/verify/
+activate migration is performed. Ordinary uninstall preserves the selected
+root's tools, settings, caches, and sources; explicit erase-all is the separate
+reviewable operation that removes Vapor-owned data and registered source trees.
 
 The command-line `vapor-installer` remains the maintenance adapter. Shared
 setup and workflow implementations are compiled from
 `resources/vapor/tools/` so first-run work does not require Rust or
 `rust-script` to already be installed.
+
+The standalone `vapor-setup install` command requires `--root DIRECTORY` for
+the first install. `repair` and `uninstall` accept the selected root explicitly
+and retain marker discovery for existing installs.
 
 ## Command mapping
 
@@ -45,17 +75,23 @@ setup and workflow implementations are compiled from
 vapor-installer status
   -> in-process app-root status
 
+vapor-installer app install --root DIRECTORY [--channel CHANNEL | --bundle DIRECTORY]
+  -> install a signed standalone release under the explicitly selected root
+
+vapor-installer app select-root --root DIRECTORY
+  -> validate an existing install and refresh the external launcher locator
+
 vapor-installer install [--app-root PATH]
-  -> register user VAPOR_HOME/PATH, then prepare player setup
+  -> legacy installed-app/player setup adapter; not first-time root selection
 
 vapor-installer uninstall [--app-root PATH]
   -> remove machine integration while preserving Vapor Home and authored source
 
 vapor-installer erase-all [--app-root PATH] --confirm
-  -> preflighted deletion of Vapor User Data and every source repository
-     registered in the canonical Superworkspace; existing legacy XDG/AppData
-     state and settings roots are listed and removed too, while unrecognized neighboring
-     files and the Steam-owned Loo-Cast depot are preserved
+  -> preflighted deletion of the selected Vapor root and every source repository
+     registered in the canonical Superworkspace; discoverable legacy XDG/AppData
+     state is listed for cleanup, while unrecognized neighboring files and the
+     Steam-owned Loo-Cast depot are preserved
 
 vapor-installer dev-env status
   -> in-process app-root status
@@ -64,7 +100,7 @@ vapor-installer dev-env install [--app-root PATH]
   -> in-process development provider setup
 
 vapor-installer toolchain install
-  -> install Vapor-managed Rust/Cargo and cross-build tools in Vapor User Data
+  -> install Vapor-managed Rust/Cargo and cross-build tools under the selected root
 
 vapor-installer dev-env uninstall [--app-root PATH]
   -> in-process development provider teardown
@@ -91,23 +127,23 @@ preferences and managed toolchain locations.
 anchor scripts.
 
 `toolchain install` is the standalone and automation path for a build host. It
-does not write into a versioned Vapor App Instance and does not install
-SteamCMD. Cargo, Rustup, Zig, LLVM-MinGW, and Vapor's cross-linker wrappers are
-kept under the canonical Vapor User Data root. `source clone` remains the
+does not write into a versioned Vapor App Instance. Cargo, Rustup, Zig,
+LLVM-MinGW, SteamCMD, and Vapor's cross-linker wrappers are kept under the
+selected root. `source clone` remains the
 Vapor-owned repository acquisition operation and accepts `--revision` with a
 full commit SHA; submodules are initialized at the exact gitlinks recorded by
 that revision. Without an explicit workspace path, source operations use the
-canonical `~/Vapor` source home.
+selected root's `sources` home.
 
 The signed standalone product lifecycle has one Installer owner:
 
 ```text
-vapor-installer app install [--channel stable] [--bundle PATH]
-vapor-installer app update [--channel stable] [--bundle PATH]
-vapor-installer app repair [--bundle PATH]
-vapor-installer app versions
-vapor-installer app activate VERSION
-vapor-installer app uninstall --confirm
+vapor-installer app install --root DIRECTORY [--channel stable] [--bundle PATH]
+vapor-installer app update [--root DIRECTORY] [--channel stable] [--bundle PATH]
+vapor-installer app repair [--root DIRECTORY] [--bundle PATH]
+vapor-installer app versions [--root DIRECTORY]
+vapor-installer app activate VERSION [--root DIRECTORY]
+vapor-installer app uninstall [--root DIRECTORY] --confirm
 vapor-installer app erase-all [--confirm]
 ```
 
@@ -115,7 +151,7 @@ It reads the signed Artifact manifest from the fixed Vapor HTTPS origin,
 verifies exact manifest bytes with the public Ed25519 key pinned in this
 binary, checks the downloaded archive's signed size and SHA-256, rejects
 unsafe archive entries and game payload roots, and stages immutable versions
-under canonical Vapor User Data before changing `active.version`. Installed
+under `<root>/apps/vapor` before changing `active.version`. Installed
 versions live under `releases/`; the active-version file selects what the
 Steam creator handoff opens next. Version swaps do not modify the Steam app or
 authored source checkouts.
@@ -126,8 +162,8 @@ versions, but the UI does not yet use it for remote version selection.
 
 The website bootstrap is a standalone `vapor-setup` binary. With no arguments
 it opens the full install/update/repair/version/uninstall UI;
-`vapor-setup install [--channel stable] [--print-root]` performs the same
-signed install headlessly for managed bootstrap automation. It does not
+`vapor-setup install --root DIRECTORY [--channel stable] [--print-root]`
+performs the same signed install headlessly for managed bootstrap automation. It does not
 require Steam or another Vapor installation and is excluded from Steam depots.
 `--print-root-file PATH` writes the installed release root for automation
 launched from a Windows GUI-subsystem executable, where captured stdout is
@@ -135,7 +171,7 @@ unavailable.
 The release bundle publishes it as a separate immutable asset whose size and
 SHA-256 are covered by the signed release manifest. Client CI is being extended
 to download that detached executable by its signed manifest digest and exercise
-it on a clean Windows runner with an isolated Local App Data root and no DLL
+it on a clean Windows runner with an isolated explicitly selected Vapor root and no DLL
 sidecar. Until that Windows job passes for a published release, packaging and
 static import checks are not runtime proof.
 
@@ -144,23 +180,22 @@ template is `Standalone-App.vapor.toml`; the release assembler places it in the
 archive as `App.vapor.toml` with the release version. It must not reuse the
 Steam-owned root `App.vapor.toml`, which contains Loo-Cast product metadata.
 
-On Linux the product path is `$XDG_DATA_HOME/vapor/apps/vapor` when
-`XDG_DATA_HOME` is absolute, otherwise `~/.local/share/vapor/apps/vapor`; on
-Windows it is `%LOCALAPPDATA%\Vapor\apps\vapor`. An absolute
-`VAPOR_USER_DATA_ROOT` changes the managed-data root. Releases are stored under
-`releases/` and the active version is an atomically replaced pointer. The current stable feed,
+On both Linux and Windows the product path is `<selected-root>/apps/vapor`.
+Releases are stored under `releases/` and the active version is an atomically
+replaced pointer. `VAPOR_USER_DATA_ROOT` is accepted only as a legacy alias for
+`VAPOR_ROOT`; it is not a separate canonical data tree. The current stable feed,
 rather than this source checkout, determines which signed setup release is
 downloadable.
 
 Erase-all is an explicit permanent-data-removal path. The standalone form
 (`vapor-installer app erase-all`) works even after the Vapor program has been
-removed. Without `--confirm`, it prints the exact Vapor User Data, existing
-legacy state/configuration roots, registered source checkout, and workspace metadata paths
-and performs no deletion. The Installer UI offers the same path with a
+removed. Without `--confirm`, it prints the exact selected Vapor root, legacy
+OS-derived locations eligible for legacy cleanup, registered source checkout,
+and workspace metadata paths and performs no deletion. The Installer UI offers the same path with a
 reviewable confirmation. It preserves unrecognized neighboring files and
 leaves Steam-managed Loo-Cast installed.
 Ordinary standalone uninstall removes the program and its shell/environment
-integration while preserving source and other User Data. The Windows CI smoke is a
+integration while preserving the selected root's mutable data and sources. The Windows CI smoke is a
 post-publication check: it can detect a broken release, but cannot prevent the
 stable pointer from advancing before that check runs.
 
