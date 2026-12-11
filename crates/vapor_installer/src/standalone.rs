@@ -18,13 +18,23 @@ use std::{
     time::Duration,
 };
 use tar::{Archive, EntryType};
-use vapor_product_layout::{StandaloneProductLayout, current_platform_id};
+use vapor_product_layout::{StandaloneProductLayout, current_platform_id, initialize_vapor_root};
 
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 const MAX_SIGNATURE_BYTES: u64 = 128;
 const MAX_ARCHIVE_ENTRIES: usize = 100_000;
 const MAX_UNPACKED_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
+
+/// Return the selected root from the running context or executable marker.
+pub fn selected_vapor_root() -> Option<PathBuf> {
+    vapor_product_layout::vapor_root()
+}
+
+/// Resolve the marker-owned root containing an executable.
+pub fn vapor_root_for_executable(executable: &Path) -> Option<PathBuf> {
+    vapor_product_layout::vapor_root_from_executable(executable)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StandaloneMaintenanceAction {
@@ -52,31 +62,112 @@ pub struct InstallReport {
     pub already_installed: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RootSelectionReport {
+    pub root: PathBuf,
+    pub version: String,
+    pub previous_root: Option<PathBuf>,
+}
+
 /// Install the latest signed release for this platform and activate it.
 pub fn install_latest(channel: &str) -> Result<InstallReport, String> {
-    install_latest_inner(channel, false, None)
+    install_latest_inner(channel, false, None, None)
+}
+
+/// Install and activate a signed release beneath an owner-selected Vapor root.
+pub fn install_latest_at(channel: &str, root: &Path) -> Result<InstallReport, String> {
+    install_latest_inner(channel, false, None, Some(root))
 }
 
 /// Install an authenticated stable release from a local immutable bundle.
 pub fn install_bundle(bundle: &Path) -> Result<InstallReport, String> {
-    install_latest_inner("stable", false, Some(bundle))
+    install_latest_inner("stable", false, Some(bundle), None)
+}
+
+/// Install an authenticated stable release bundle beneath an owner-selected
+/// Vapor root.
+pub fn install_bundle_at(bundle: &Path, root: &Path) -> Result<InstallReport, String> {
+    install_latest_inner("stable", false, Some(bundle), Some(root))
 }
 
 pub fn repair_latest() -> Result<InstallReport, String> {
     ensure_maintenance_is_outside_release()?;
-    install_latest_inner("stable", true, None)
+    install_latest_inner("stable", true, None, None)
+}
+
+pub fn repair_latest_at(root: &Path) -> Result<InstallReport, String> {
+    let root = require_existing_vapor_root(root)?;
+    ensure_maintenance_is_outside_release_at(Some(&root))?;
+    install_latest_inner("stable", true, None, Some(&root))
 }
 
 /// Repair from the exact authenticated stable bundle selected by the caller.
 pub fn repair_bundle(bundle: &Path) -> Result<InstallReport, String> {
     ensure_maintenance_is_outside_release()?;
-    install_latest_inner("stable", true, Some(bundle))
+    install_latest_inner("stable", true, Some(bundle), None)
+}
+
+pub fn repair_bundle_at(bundle: &Path, root: &Path) -> Result<InstallReport, String> {
+    let root = require_existing_vapor_root(root)?;
+    ensure_maintenance_is_outside_release_at(Some(&root))?;
+    install_latest_inner("stable", true, Some(bundle), Some(&root))
+}
+
+/// Select an already-installed root for out-of-root launchers without
+/// downloading, moving, initializing, or deleting any Vapor data.
+pub fn select_existing_root_at(root: &Path) -> Result<RootSelectionReport, String> {
+    let home = vapor_product_layout::user_home_directory().ok_or_else(|| {
+        "could not locate the user home for Vapor launcher registration".to_owned()
+    })?;
+    select_existing_root_for_home(root, &home)
+}
+
+fn select_existing_root_for_home(root: &Path, home: &Path) -> Result<RootSelectionReport, String> {
+    let root =
+        vapor_product_layout::vapor_root_for(cfg!(windows), None, None, None, None, Some(root))
+            .ok_or_else(|| "Vapor root must be an absolute folder path".to_owned())?;
+    let root = fs::canonicalize(&root)
+        .map_err(|error| format!("could not open selected Vapor root: {error}"))?;
+    if !vapor_product_layout::has_valid_vapor_root_marker(&root) {
+        return Err(format!(
+            "{} is not a marked Vapor root; no launcher settings were changed",
+            root.display()
+        ));
+    }
+
+    let layout = StandaloneProductLayout::from_vapor_root(root.clone());
+    let version = layout
+        .active_version()
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "selected Vapor root has no active release".to_owned())?;
+    let entrypoint = layout
+        .active_entrypoint()
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "selected Vapor root has no usable active entrypoint".to_owned())?;
+    let release = layout
+        .release_root(&version)
+        .map_err(|error| error.to_string())?;
+    vapor_core::VaporInstallation::from_explicit_root(release)
+        .map_err(|error| format!("selected Vapor root's active release is invalid: {error}"))?;
+    if !entrypoint.is_file() {
+        return Err("selected Vapor root's active entrypoint is missing".to_owned());
+    }
+
+    let previous_root = vapor_product_layout::read_registered_vapor_root_at(home);
+    vapor_product_layout::write_registered_vapor_root_at(home, &root)
+        .map_err(|error| format!("could not update the external Vapor root locator: {error}"))?;
+    Ok(RootSelectionReport {
+        root,
+        version,
+        previous_root,
+    })
 }
 
 fn install_latest_inner(
     channel: &str,
     force_repair: bool,
     local_bundle: Option<&Path>,
+    selected_root: Option<&Path>,
 ) -> Result<InstallReport, String> {
     if !safe_segment(channel) {
         return Err("release channel must be a safe ASCII path segment".to_owned());
@@ -113,8 +204,13 @@ fn install_latest_inner(
         (manifest, Some(client))
     };
 
-    let layout = StandaloneProductLayout::discover()
-        .ok_or_else(|| "could not determine Vapor's canonical user-data location".to_owned())?;
+    let layout = match selected_root {
+        Some(root) => {
+            let canonical_root = initialize_vapor_root(root).map_err(|error| error.to_string())?;
+            StandaloneProductLayout::from_vapor_root(canonical_root)
+        }
+        None => standalone_layout(None)?,
+    };
     ensure_product_root(&layout)?;
 
     let previous_version = layout.active_version().map_err(|error| error.to_string())?;
@@ -142,6 +238,7 @@ fn install_latest_inner(
             layout
                 .activate_version(&manifest.version.to_string())
                 .map_err(|error| error.to_string())?;
+            register_root_for_current_user(layout.vapor_root())?;
             return Ok(InstallReport {
                 version: manifest.version,
                 channel: manifest.channel,
@@ -247,6 +344,7 @@ fn install_latest_inner(
             )
         })?;
     }
+    register_root_for_current_user(layout.vapor_root())?;
 
     Ok(InstallReport {
         version: manifest.version,
@@ -262,13 +360,20 @@ fn install_latest_inner(
 /// configuration, caches, logs, saves, and authored source checkouts.
 pub fn uninstall_app() -> Result<Vec<PathBuf>, String> {
     ensure_maintenance_is_outside_release()?;
-    let layout = StandaloneProductLayout::discover()
-        .ok_or_else(|| "could not determine Vapor's canonical user-data location".to_owned())?;
+    uninstall_app_with_layout(standalone_layout(None)?)
+}
+
+pub fn uninstall_app_at(root: &Path) -> Result<Vec<PathBuf>, String> {
+    ensure_maintenance_is_outside_release_at(Some(root))?;
+    uninstall_app_with_layout(standalone_layout(Some(root))?)
+}
+
+fn uninstall_app_with_layout(layout: StandaloneProductLayout) -> Result<Vec<PathBuf>, String> {
     let _ = layout.active_version().map_err(|error| error.to_string())?;
     let root = layout.root();
     match fs::symlink_metadata(root) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            vapor_core::remove_standalone_machine_integration()
+            vapor_core::remove_standalone_machine_integration_at(layout.vapor_root())
                 .map_err(|error| error.to_string())?;
             return Ok(Vec::new());
         }
@@ -345,7 +450,7 @@ pub fn uninstall_app() -> Result<Vec<PathBuf>, String> {
             })?;
         }
     }
-    vapor_core::remove_standalone_machine_integration()
+    vapor_core::remove_standalone_machine_integration_at(layout.vapor_root())
         .map_err(|error| format!("could not remove Vapor's shell integration: {error}"))?;
     if remove_releases {
         fs::remove_dir_all(&releases)
@@ -381,24 +486,49 @@ pub fn uninstall_app() -> Result<Vec<PathBuf>, String> {
 pub fn schedule_maintenance_handoff(
     action: StandaloneMaintenanceAction,
     bundle: Option<&Path>,
+    root: Option<&Path>,
 ) -> Result<Option<PathBuf>, String> {
     #[cfg(windows)]
     {
-        schedule_windows_maintenance_handoff(action, bundle)
+        schedule_windows_maintenance_handoff(action, bundle, root)
     }
     #[cfg(not(windows))]
     {
         let _ = action;
         let _ = bundle;
+        let _ = root;
         Ok(None)
     }
 }
 
+#[cfg(any(windows, test))]
+fn maintenance_root(explicit_root: Option<&Path>) -> Result<PathBuf, String> {
+    let Some(root) = explicit_root else {
+        return vapor_product_layout::user_data_root()
+            .ok_or_else(|| "could not determine Vapor's selected root".to_owned());
+    };
+    let selected =
+        vapor_product_layout::vapor_root_for(cfg!(windows), None, None, None, None, Some(root))
+            .ok_or_else(|| "Vapor root must be an absolute folder path".to_owned())?;
+    match fs::canonicalize(&selected) {
+        Ok(canonical) => Ok(canonical),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(selected),
+        Err(error) => Err(format!("could not resolve Vapor's selected root: {error}")),
+    }
+}
+
 fn ensure_maintenance_is_outside_release() -> Result<(), String> {
+    ensure_maintenance_is_outside_release_at(None)
+}
+
+fn ensure_maintenance_is_outside_release_at(root: Option<&Path>) -> Result<(), String> {
     #[cfg(windows)]
     {
-        let layout = StandaloneProductLayout::discover()
-            .ok_or_else(|| "could not determine Vapor's canonical user-data location".to_owned())?;
+        let layout = match root {
+            Some(root) => StandaloneProductLayout::from_vapor_root(root.to_path_buf()),
+            None => StandaloneProductLayout::discover()
+                .ok_or_else(|| "could not determine Vapor's selected root".to_owned())?,
+        };
         let executable = std::env::current_exe()
             .map_err(|error| format!("could not identify the running Vapor executable: {error}"))?;
         if managed_release_bin_for_executable(&layout.releases_root(), &executable)?.is_some() {
@@ -407,6 +537,8 @@ fn ensure_maintenance_is_outside_release() -> Result<(), String> {
             );
         }
     }
+    #[cfg(not(windows))]
+    let _ = root;
     Ok(())
 }
 
@@ -414,12 +546,12 @@ fn ensure_maintenance_is_outside_release() -> Result<(), String> {
 fn schedule_windows_maintenance_handoff(
     action: StandaloneMaintenanceAction,
     bundle: Option<&Path>,
+    explicit_root: Option<&Path>,
 ) -> Result<Option<PathBuf>, String> {
     use std::os::windows::process::CommandExt;
 
     let bundle = absolute_bundle_path(bundle)?;
-    let user_data_root = vapor_product_layout::user_data_root()
-        .ok_or_else(|| "could not determine Vapor's canonical user-data location".to_owned())?;
+    let user_data_root = maintenance_root(explicit_root)?;
     let layout = StandaloneProductLayout::from_user_data_root(user_data_root.clone());
     let _ = layout.active_version().map_err(|error| error.to_string())?;
     let executable = std::env::current_exe()
@@ -581,7 +713,7 @@ fn windows_maintenance_script(
     ready: &Path,
     stage: &Path,
     log: &Path,
-    user_data_root: &Path,
+    vapor_root: &Path,
     bundle: Option<&Path>,
 ) -> String {
     format!(
@@ -600,7 +732,7 @@ try {{
     $parent.WaitForExit()
     Set-Location -LiteralPath $stage
     $env:VAPOR_HOME = $null
-    $env:VAPOR_USER_DATA_ROOT = {user_data_root}
+    $env:VAPOR_ROOT = {vapor_root}
     $arguments = @($operation, '--handoff-worker')
     if ($operation -eq 'repair' -and $bundle) {{ $arguments += @('--bundle', $bundle) }}
     if ($operation -eq 'uninstall') {{ $arguments += '--confirm' }}
@@ -623,7 +755,7 @@ exit $exitCode
         ready = powershell_literal(&ready.to_string_lossy()),
         stage = powershell_literal(&stage.to_string_lossy()),
         log = powershell_literal(&log.to_string_lossy()),
-        user_data_root = powershell_literal(&user_data_root.to_string_lossy()),
+        vapor_root = powershell_literal(&vapor_root.to_string_lossy()),
         bundle = bundle
             .map(|path| powershell_literal(&path.to_string_lossy()))
             .unwrap_or_else(|| "$null".to_owned()),
@@ -731,22 +863,43 @@ fn assert_helper_payload_is_safe(payload: &[PathBuf], bin_directory: &Path) -> R
 }
 
 pub fn installed_versions() -> Result<Vec<String>, String> {
-    let layout = StandaloneProductLayout::discover()
-        .ok_or_else(|| "could not determine Vapor's canonical user-data location".to_owned())?;
+    installed_versions_at_root(None)
+}
+
+pub fn installed_versions_at(root: &Path) -> Result<Vec<String>, String> {
+    installed_versions_at_root(Some(root))
+}
+
+fn installed_versions_at_root(root: Option<&Path>) -> Result<Vec<String>, String> {
+    let layout = standalone_layout(root)?;
     layout
         .installed_versions()
         .map_err(|error| error.to_string())
 }
 
 pub fn active_version() -> Result<Option<String>, String> {
-    let layout = StandaloneProductLayout::discover()
-        .ok_or_else(|| "could not determine Vapor's canonical user-data location".to_owned())?;
+    active_version_at_root(None)
+}
+
+pub fn active_version_at(root: &Path) -> Result<Option<String>, String> {
+    active_version_at_root(Some(root))
+}
+
+fn active_version_at_root(root: Option<&Path>) -> Result<Option<String>, String> {
+    let layout = standalone_layout(root)?;
     layout.active_version().map_err(|error| error.to_string())
 }
 
 pub fn active_entrypoint() -> Result<PathBuf, String> {
-    let layout = StandaloneProductLayout::discover()
-        .ok_or_else(|| "could not determine Vapor's canonical user-data location".to_owned())?;
+    active_entrypoint_at_root(None)
+}
+
+pub fn active_entrypoint_at(root: &Path) -> Result<PathBuf, String> {
+    active_entrypoint_at_root(Some(root))
+}
+
+fn active_entrypoint_at_root(root: Option<&Path>) -> Result<PathBuf, String> {
+    let layout = standalone_layout(root)?;
     let version = layout
         .active_version()
         .map_err(|error| error.to_string())?
@@ -763,8 +916,18 @@ pub fn active_entrypoint() -> Result<PathBuf, String> {
 }
 
 pub fn activate_installed_version(version: &str) -> Result<PathBuf, String> {
-    let layout = StandaloneProductLayout::discover()
-        .ok_or_else(|| "could not determine Vapor's canonical user-data location".to_owned())?;
+    activate_installed_version_at_root(None, version)
+}
+
+pub fn activate_installed_version_at(root: &Path, version: &str) -> Result<PathBuf, String> {
+    activate_installed_version_at_root(Some(root), version)
+}
+
+fn activate_installed_version_at_root(
+    root: Option<&Path>,
+    version: &str,
+) -> Result<PathBuf, String> {
+    let layout = standalone_layout(root)?;
     let entrypoint = layout
         .entrypoint_path(version)
         .map_err(|error| error.to_string())?;
@@ -777,6 +940,63 @@ pub fn activate_installed_version(version: &str) -> Result<PathBuf, String> {
         .activate_version(version)
         .map_err(|error| error.to_string())?;
     Ok(entrypoint)
+}
+
+/// Resolve an explicit root or the already installed root discoverable from
+/// the running executable. No platform default is consulted.
+fn standalone_layout(root: Option<&Path>) -> Result<StandaloneProductLayout, String> {
+    match root {
+        Some(root) => Ok(StandaloneProductLayout::from_vapor_root(
+            require_existing_vapor_root(root)?,
+        )),
+        None => StandaloneProductLayout::discover().ok_or_else(|| {
+            "Vapor has no selected root. Choose an absolute folder with `app install --root <folder>` or set VAPOR_ROOT.".to_owned()
+        }),
+    }
+}
+
+/// Resolve an explicit root for an operation that reads or changes an
+/// existing install. Only first install may initialize an unmarked directory.
+fn require_existing_vapor_root(root: &Path) -> Result<PathBuf, String> {
+    let absolute =
+        vapor_product_layout::vapor_root_for(cfg!(windows), None, None, None, None, Some(root))
+            .ok_or_else(|| "Vapor root must be an absolute folder path".to_owned())?;
+    match fs::symlink_metadata(&absolute) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+            return Err(format!(
+                "{} is not a marked Vapor root; no installed files were changed",
+                absolute.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(error) => {
+            return Err(format!("could not open selected Vapor root: {error}"));
+        }
+    }
+    let canonical = fs::canonicalize(&absolute)
+        .map_err(|error| format!("could not open selected Vapor root: {error}"))?;
+    if !vapor_product_layout::has_valid_vapor_root_marker(&canonical) {
+        return Err(format!(
+            "{} is not a marked Vapor root; no installed files were changed",
+            canonical.display()
+        ));
+    }
+    Ok(canonical)
+}
+
+fn register_root_for_current_user(root: &Path) -> Result<(), String> {
+    let home = vapor_product_layout::user_home_directory().ok_or_else(|| {
+            "Vapor installed successfully, but no user home was available to register its external launcher path".to_owned()
+        })?;
+    register_root_for_external_launchers_at(&home, root)
+}
+
+fn register_root_for_external_launchers_at(home: &Path, root: &Path) -> Result<(), String> {
+    vapor_product_layout::write_registered_vapor_root_at(home, root).map_err(|error| {
+        format!(
+            "Vapor installed successfully, but its external launcher root pointer could not be updated: {error}"
+        )
+    })
 }
 
 fn get_bounded(client: &Client, url: &str, limit: u64) -> Result<Vec<u8>, String> {
@@ -1339,12 +1559,215 @@ impl Drop for StageDirectory {
 #[cfg(test)]
 mod tests {
     use super::{
-        StandaloneMaintenanceAction, absolute_bundle_path, managed_release_bin_for_executable,
-        powershell_literal, verify_local_bundle, windows_maintenance_script,
+        StandaloneMaintenanceAction, absolute_bundle_path, activate_installed_version_at,
+        active_entrypoint_at, active_version_at, installed_versions_at, maintenance_root,
+        managed_release_bin_for_executable, powershell_literal,
+        register_root_for_external_launchers_at, repair_bundle_at, select_existing_root_for_home,
+        uninstall_app_at, verify_local_bundle, windows_maintenance_script,
     };
     use semver::Version;
     use std::fs;
     use std::path::Path;
+
+    #[test]
+    fn setup_registers_the_selected_root_for_launchers_outside_that_root() {
+        let parent = std::env::temp_dir().join(format!(
+            "vapor-launch-root-registration-test-{}-{}",
+            std::process::id(),
+            NEXT_TEST_ROOT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let home = parent.join("home");
+        let root = parent.join("external-drive/Vapor");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join(vapor_product_layout::VAPOR_ROOT_MARKER_FILE_NAME),
+            vapor_product_layout::VAPOR_ROOT_MARKER_CONTENT,
+        )
+        .unwrap();
+
+        register_root_for_external_launchers_at(&home, &root).unwrap();
+        assert_eq!(
+            vapor_product_layout::read_registered_vapor_root_at(&home),
+            Some(root.clone())
+        );
+
+        fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[test]
+    fn selecting_a_moved_root_validates_it_then_refreshes_only_the_locator() {
+        let parent = std::env::temp_dir().join(format!(
+            "vapor-reselect-root-test-{}-{}",
+            std::process::id(),
+            NEXT_TEST_ROOT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let home = parent.join("home");
+        let previous = parent.join("old-drive/Vapor");
+        let selected = parent.join("new-drive/Big Fat Storage/Vapor");
+        fs::create_dir_all(&home).unwrap();
+        create_installed_root(&previous);
+        create_installed_root(&selected);
+        register_root_for_external_launchers_at(&home, &previous).unwrap();
+
+        let report = select_existing_root_for_home(&selected, &home).unwrap();
+
+        assert_eq!(report.root, fs::canonicalize(&selected).unwrap());
+        assert_eq!(report.version, "0.5.0-pre-alpha-0.1.6");
+        assert_eq!(
+            vapor_product_layout::read_registered_vapor_root_at(&home),
+            Some(fs::canonicalize(&selected).unwrap())
+        );
+        assert!(previous.join("Vapor-Root.toml").is_file());
+        assert!(selected.join("Vapor-Root.toml").is_file());
+
+        fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[test]
+    fn selecting_an_unmarked_root_preserves_the_existing_locator() {
+        let parent = std::env::temp_dir().join(format!(
+            "vapor-reselect-invalid-root-test-{}-{}",
+            std::process::id(),
+            NEXT_TEST_ROOT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let home = parent.join("home");
+        let previous = parent.join("existing/Vapor");
+        let unrelated = parent.join("unrelated");
+        let incomplete = parent.join("incomplete/Vapor");
+        fs::create_dir_all(&home).unwrap();
+        create_installed_root(&previous);
+        fs::create_dir_all(&unrelated).unwrap();
+        fs::write(unrelated.join("keep.txt"), "preserve me").unwrap();
+        fs::create_dir_all(&incomplete).unwrap();
+        fs::write(
+            incomplete.join(vapor_product_layout::VAPOR_ROOT_MARKER_FILE_NAME),
+            vapor_product_layout::VAPOR_ROOT_MARKER_CONTENT,
+        )
+        .unwrap();
+        register_root_for_external_launchers_at(&home, &previous).unwrap();
+
+        assert!(select_existing_root_for_home(&unrelated, &home).is_err());
+        assert!(select_existing_root_for_home(&incomplete, &home).is_err());
+
+        assert_eq!(
+            vapor_product_layout::read_registered_vapor_root_at(&home),
+            Some(fs::canonicalize(&previous).unwrap())
+        );
+        assert_eq!(
+            fs::read_to_string(unrelated.join("keep.txt")).unwrap(),
+            "preserve me"
+        );
+
+        fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[test]
+    fn maintenance_and_release_inspection_reject_unmarked_roots_without_touching_them() {
+        let parent = std::env::temp_dir().join(format!(
+            "vapor-unmarked-maintenance-root-test-{}-{}",
+            std::process::id(),
+            NEXT_TEST_ROOT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let root = parent.join("unrelated folder");
+        let releases = root.join("apps/vapor/releases");
+        fs::create_dir_all(&releases).unwrap();
+        let sentinel = releases.join("keep.txt");
+        fs::write(&sentinel, "unrelated data").unwrap();
+
+        let expected = "not a marked Vapor root";
+        assert!(
+            repair_bundle_at(Path::new("missing-bundle"), &root)
+                .unwrap_err()
+                .contains(expected)
+        );
+        assert!(uninstall_app_at(&root).unwrap_err().contains(expected));
+        assert!(installed_versions_at(&root).unwrap_err().contains(expected));
+        assert!(active_version_at(&root).unwrap_err().contains(expected));
+        assert!(active_entrypoint_at(&root).unwrap_err().contains(expected));
+        assert!(
+            activate_installed_version_at(&root, "0.5.0-pre-alpha-0.1.0")
+                .unwrap_err()
+                .contains(expected)
+        );
+
+        assert!(
+            !root
+                .join(vapor_product_layout::VAPOR_ROOT_MARKER_FILE_NAME)
+                .exists()
+        );
+        assert_eq!(fs::read_to_string(sentinel).unwrap(), "unrelated data");
+
+        fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_maintenance_root_rejects_a_symlink_to_a_marked_root() {
+        let parent = std::env::temp_dir().join(format!(
+            "vapor-symlink-maintenance-root-test-{}-{}",
+            std::process::id(),
+            NEXT_TEST_ROOT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let real_root = parent.join("real-root");
+        let link = parent.join("selected-root");
+        fs::create_dir_all(&real_root).unwrap();
+        fs::write(
+            real_root.join(vapor_product_layout::VAPOR_ROOT_MARKER_FILE_NAME),
+            vapor_product_layout::VAPOR_ROOT_MARKER_CONTENT,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&real_root, &link).unwrap();
+
+        assert!(
+            installed_versions_at(&link)
+                .unwrap_err()
+                .contains("not a marked Vapor root")
+        );
+
+        fs::remove_dir_all(parent).unwrap();
+    }
+
+    fn create_installed_root(root: &Path) {
+        let root = root.to_path_buf();
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join(vapor_product_layout::VAPOR_ROOT_MARKER_FILE_NAME),
+            vapor_product_layout::VAPOR_ROOT_MARKER_CONTENT,
+        )
+        .unwrap();
+        let products = vapor_product_layout::StandaloneProductLayout::from_vapor_root(root);
+        let version = "0.5.0-pre-alpha-0.1.6";
+        let release = products.release_root(version).unwrap();
+        let entrypoint = products.entrypoint_path(version).unwrap();
+        fs::create_dir_all(entrypoint.parent().unwrap()).unwrap();
+        fs::write(entrypoint, b"entrypoint fixture").unwrap();
+        fs::write(
+            release.join("Vapor-Home.toml"),
+            "schema = 1\n\n[vapor]\nid = \"ghf-studios/vapor\"\n",
+        )
+        .unwrap();
+        fs::write(products.active_version_path(), format!("{version}\n")).unwrap();
+    }
+
+    #[test]
+    fn maintenance_uses_the_explicit_root_instead_of_ambient_discovery() {
+        let parent = std::env::temp_dir().join(format!(
+            "vapor-maintenance-root-test-{}-{}",
+            std::process::id(),
+            NEXT_TEST_ROOT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let selected = parent.join("selected-root");
+        fs::create_dir_all(&selected).expect("create explicit root");
+
+        let resolved = maintenance_root(Some(&selected)).expect("resolve explicit root");
+
+        assert_eq!(
+            resolved,
+            fs::canonicalize(&selected).expect("canonicalize root")
+        );
+        fs::remove_dir_all(parent).expect("remove fixture");
+    }
 
     #[test]
     fn identifies_only_executables_inside_a_managed_release() {
@@ -1383,8 +1806,8 @@ mod tests {
             StandaloneMaintenanceAction::Uninstall,
             Path::new("C:\\Temp\\vapor\\worker-ready"),
             Path::new("C:\\Temp\\vapor"),
-            Path::new("C:\\Users\\test\\Vapor\\user-data\\logs\\maintenance.log"),
-            Path::new("C:\\Users\\test\\Vapor\\user-data"),
+            Path::new("D:\\Vapor\\logs\\maintenance.log"),
+            Path::new("D:\\Vapor"),
             None,
         );
 
@@ -1393,7 +1816,7 @@ mod tests {
         assert!(script.contains("$arguments = @($operation, '--handoff-worker')"));
         assert!(script.contains("$arguments += '--confirm'"));
         assert!(script.contains("$env:VAPOR_HOME = $null"));
-        assert!(script.contains("$env:VAPOR_USER_DATA_ROOT = 'C:\\Users\\test\\Vapor\\user-data'"));
+        assert!(script.contains("$env:VAPOR_ROOT = 'D:\\Vapor'"));
         assert!(script.contains("[Text.UTF8Encoding]::new($false)"));
         assert!(script.contains("Remove-Item -LiteralPath $stage"));
     }
@@ -1407,7 +1830,7 @@ mod tests {
             Path::new("C:\\Temp\\vapor\\worker-ready"),
             Path::new("C:\\Temp\\vapor"),
             Path::new("C:\\Temp\\vapor\\maintenance.log"),
-            Path::new("C:\\Users\\test\\Vapor\\user-data"),
+            Path::new("D:\\Vapor"),
             Some(Path::new("C:\\Temp\\release's bundle")),
         );
 

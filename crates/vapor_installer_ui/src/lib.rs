@@ -30,6 +30,7 @@ pub struct InstallerApp {
     role: InstallationRoleSnapshot,
     selected_role: vapor_core::VaporRole,
     selected_release: String,
+    selected_vapor_root: String,
     standalone_bootstrap: bool,
 }
 
@@ -47,6 +48,26 @@ enum InstallerPage {
 }
 
 impl InstallerApp {
+    fn selected_root_path(&self) -> Option<PathBuf> {
+        let value = self.selected_vapor_root.trim();
+        let root = PathBuf::from(value);
+        (!value.is_empty() && root.is_absolute()).then_some(root)
+    }
+
+    fn running_from_selected_root(root: &Path) -> bool {
+        let Ok(executable) = std::env::current_exe() else {
+            return false;
+        };
+        let Some(running_root) =
+            vapor_installer::standalone::vapor_root_for_executable(&executable)
+        else {
+            return false;
+        };
+        std::fs::canonicalize(root)
+            .ok()
+            .is_some_and(|selected| selected == running_root)
+    }
+
     fn can_start_operation(&self) -> bool {
         self.receiver.is_none() && self.ide_receiver.is_none()
     }
@@ -87,6 +108,9 @@ impl InstallerApp {
             role: InstallationRoleSnapshot::default(),
             selected_role: vapor_core::VaporRole::Player,
             selected_release: String::new(),
+            selected_vapor_root: vapor_installer::standalone::selected_vapor_root()
+                .map(|root| root.display().to_string())
+                .unwrap_or_default(),
             standalone_bootstrap: false,
         };
         app.refresh_role();
@@ -118,6 +142,9 @@ impl InstallerApp {
             selected_release: vapor_installer::standalone::active_version()
                 .ok()
                 .flatten()
+                .unwrap_or_default(),
+            selected_vapor_root: vapor_installer::standalone::selected_vapor_root()
+                .map(|root| root.display().to_string())
                 .unwrap_or_default(),
             standalone_bootstrap: true,
         }
@@ -197,16 +224,51 @@ impl InstallerApp {
     }
 
     fn install_standalone_release(&mut self) {
+        let selected_root = self.selected_vapor_root.trim().to_owned();
+        if selected_root.is_empty() {
+            self.status = "Choose an absolute folder for Vapor before installing.".to_owned();
+            return;
+        }
+        let selected_root = PathBuf::from(selected_root);
         let (sender, receiver) = mpsc::channel();
         self.receiver = Some(receiver);
-        self.status = "Checking the signed stable Vapor release…".to_owned();
+        self.status = format!(
+            "Checking the signed stable Vapor release for {}…",
+            selected_root.display()
+        );
         thread::spawn(move || {
-            let result = vapor_installer::standalone::install_latest("stable").map(|report| {
-                InstallerTaskResult {
+            let result = vapor_installer::standalone::install_latest_at("stable", &selected_root)
+                .map(|report| InstallerTaskResult {
                     message: format!(
                         "Vapor {} is ready at {}. Steam Play remains available without Vapor.",
                         report.version,
                         report.release_root.display()
+                    ),
+                    role: None,
+                    close_after_handoff: false,
+                });
+            let _ = sender.send(result);
+        });
+    }
+
+    fn select_existing_standalone_root(&mut self) {
+        let Some(root) = self.selected_root_path() else {
+            self.status = "Choose an absolute Vapor folder before selecting it.".to_owned();
+            return;
+        };
+        let (sender, receiver) = mpsc::channel();
+        self.receiver = Some(receiver);
+        self.status = format!(
+            "Verifying the existing Vapor installation at {}…",
+            root.display()
+        );
+        thread::spawn(move || {
+            let result = vapor_installer::standalone::select_existing_root_at(&root).map(|report| {
+                InstallerTaskResult {
+                    message: format!(
+                        "Vapor {} at {} is selected for external launchers. No files were moved or downloaded. The previous root remains intact; select it again to roll back.",
+                        report.version,
+                        report.root.display()
                     ),
                     role: None,
                     close_after_handoff: false,
@@ -217,33 +279,44 @@ impl InstallerApp {
     }
 
     fn activate_standalone_release(&mut self, version: String) {
+        let Some(root) = self.selected_root_path() else {
+            self.status = "Choose an absolute Vapor folder before selecting a release.".to_owned();
+            return;
+        };
         let (sender, receiver) = mpsc::channel();
         self.receiver = Some(receiver);
         self.status = format!("Selecting Vapor {version} for the next launch…");
         thread::spawn(move || {
-            let result =
-                vapor_installer::standalone::activate_installed_version(&version).map(|_| {
-                    InstallerTaskResult {
-                        message: format!(
-                            "Vapor {version} is selected and will open on the next launch."
-                        ),
-                        role: None,
-                        close_after_handoff: false,
-                    }
-                });
+            let result = vapor_installer::standalone::activate_installed_version_at(
+                &root, &version,
+            )
+            .map(|_| InstallerTaskResult {
+                message: format!("Vapor {version} is selected and will open on the next launch."),
+                role: None,
+                close_after_handoff: false,
+            });
             let _ = sender.send(result);
         });
     }
 
     fn repair_standalone_release(&mut self) {
+        let Some(root) = self.selected_root_path() else {
+            self.status = "Choose an absolute Vapor folder before repairing.".to_owned();
+            return;
+        };
         let (sender, receiver) = mpsc::channel();
         self.receiver = Some(receiver);
         self.status = "Downloading and verifying the signed stable release for repair…".to_owned();
         thread::spawn(move || {
-            let result = match vapor_installer::standalone::schedule_maintenance_handoff(
-                vapor_installer::standalone::StandaloneMaintenanceAction::Repair,
-                None,
-            ) {
+            let result = match if Self::running_from_selected_root(&root) {
+                vapor_installer::standalone::schedule_maintenance_handoff(
+                    vapor_installer::standalone::StandaloneMaintenanceAction::Repair,
+                    None,
+                    Some(&root),
+                )
+            } else {
+                Ok(None)
+            } {
                 Ok(Some(log)) => Ok(InstallerTaskResult {
                     message: format!(
                         "Repair was handed off. Vapor will close and finish the repair; result log: {}",
@@ -252,13 +325,13 @@ impl InstallerApp {
                     role: None,
                     close_after_handoff: true,
                 }),
-                Ok(None) => {
-                    vapor_installer::standalone::repair_latest().map(|report| InstallerTaskResult {
+                Ok(None) => vapor_installer::standalone::repair_latest_at(&root).map(|report| {
+                    InstallerTaskResult {
                         message: format!("Vapor {} was repaired and activated.", report.version),
                         role: None,
                         close_after_handoff: false,
-                    })
-                }
+                    }
+                }),
                 Err(error) => Err(error),
             };
             let _ = sender.send(result);
@@ -266,21 +339,30 @@ impl InstallerApp {
     }
 
     fn uninstall_standalone_release(&mut self) {
+        let Some(root) = self.selected_root_path() else {
+            self.status = "Choose an absolute Vapor folder before removing Vapor.".to_owned();
+            return;
+        };
         let (sender, receiver) = mpsc::channel();
         self.receiver = Some(receiver);
         self.status = "Removing installed Vapor program versions…".to_owned();
         thread::spawn(move || {
-            let result = match vapor_installer::standalone::schedule_maintenance_handoff(
-                vapor_installer::standalone::StandaloneMaintenanceAction::Uninstall,
-                None,
-            ) {
+            let result = match if Self::running_from_selected_root(&root) {
+                vapor_installer::standalone::schedule_maintenance_handoff(
+                    vapor_installer::standalone::StandaloneMaintenanceAction::Uninstall,
+                    None,
+                    Some(&root),
+                )
+            } else {
+                Ok(None)
+            } {
                 Ok(Some(log)) => Ok(InstallerTaskResult {
                     message: format!("Removal was handed off. Vapor will close and finish removing its program files; result log: {}", log.display()),
                     role: None,
                     close_after_handoff: true,
                 }),
-                Ok(None) => vapor_installer::standalone::uninstall_app().map(|preserved| {
-                    let mut message = "Vapor program versions and their shell integration were removed. User data and source were preserved.".to_owned();
+                Ok(None) => vapor_installer::standalone::uninstall_app_at(&root).map(|preserved| {
+                    let mut message = "Vapor program versions were removed. User data and source were preserved; legacy shell/PATH integration was cleaned up.".to_owned();
                     for path in preserved {
                         message.push_str(&format!("\nPreserved unrecognized entry: {}", path.display()));
                     }
@@ -293,7 +375,11 @@ impl InstallerApp {
     }
 
     fn preview_vapor_data_erasure(&mut self) {
-        match vapor_core::plan_vapor_data_erasure() {
+        let plan = self
+            .selected_root_path()
+            .map(|root| vapor_core::plan_vapor_data_erasure_for_root(&root))
+            .unwrap_or_else(vapor_core::plan_vapor_data_erasure);
+        match plan {
             Ok(plan) => {
                 self.vapor_data_erasure_plan = Some(plan);
                 self.confirm_vapor_data_erasure = true;
@@ -331,10 +417,14 @@ impl InstallerApp {
     }
 
     fn launch_standalone_release(&mut self) {
+        let Some(root) = self.selected_root_path() else {
+            self.status = "Choose an absolute Vapor folder before opening Vapor.".to_owned();
+            return;
+        };
         let result = (|| {
-            let version = vapor_installer::standalone::active_version()?
+            let version = vapor_installer::standalone::active_version_at(&root)?
                 .ok_or_else(|| "Vapor is not installed yet.".to_owned())?;
-            let executable = vapor_installer::standalone::active_entrypoint()?;
+            let executable = vapor_installer::standalone::active_entrypoint_at(&root)?;
             vapor_core::managed_process::background_command(executable)
                 .spawn()
                 .map_err(|error| format!("Could not open Vapor {version}: {error}"))?;
@@ -355,21 +445,26 @@ impl InstallerApp {
                 "Standalone Vapor app"
             });
             ui.label(
-                "Install or update Vapor in its own user-data location. This does not touch the Steam game or your source checkouts.",
+                "Install Vapor and its managed files below one folder you choose. This does not touch the Steam game or move existing source checkouts.",
             );
-            match vapor_installer::standalone::active_version() {
-                Ok(Some(version)) => ui.label(format!("Active release: {version}")),
-                Ok(None) => ui.label("Vapor is not installed on this device yet."),
-                Err(error) => ui.colored_label(
+            ui.label("Vapor folder (absolute path; same layout on Linux and Windows)");
+            ui.text_edit_singleline(&mut self.selected_vapor_root);
+            ui.small("Example: /mnt/Big Fat 1TB Storage/Vapor or E:\\Big Fat 1TB Storage\\Vapor");
+            ui.small("After moving an existing Vapor folder, select it here to refresh Steam and other external launchers. The folder itself is not copied or changed.");
+            let selected_root = self.selected_root_path();
+            match selected_root.as_deref().map(vapor_installer::standalone::active_version_at) {
+                Some(Ok(Some(version))) => ui.label(format!("Active release: {version}")),
+                Some(Ok(None)) | None => ui.label("No Vapor release is installed in this folder yet."),
+                Some(Err(error)) => ui.colored_label(
                     egui::Color32::YELLOW,
                     format!("Could not read the active release: {error}"),
                 ),
             };
-            match vapor_installer::standalone::installed_versions() {
-                Ok(versions) if !versions.is_empty() => {
-                    let active = vapor_installer::standalone::active_version()
+            match selected_root.as_deref().map(vapor_installer::standalone::installed_versions_at) {
+                Some(Ok(versions)) if !versions.is_empty() => {
+                    let active = selected_root.as_deref().and_then(|root| vapor_installer::standalone::active_version_at(root)
                         .ok()
-                        .flatten()
+                        .flatten())
                         .unwrap_or_default();
                     if !versions.iter().any(|version| version == &self.selected_release) {
                         self.selected_release = active.clone();
@@ -404,8 +499,8 @@ impl InstallerApp {
                         }
                     });
                 }
-                Ok(_) => {}
-                Err(error) => {
+                Some(Ok(_)) | None => {}
+                Some(Err(error)) => {
                     ui.colored_label(
                         egui::Color32::YELLOW,
                         format!("Could not list installed releases: {error}"),
@@ -415,11 +510,19 @@ impl InstallerApp {
             ui.add_space(6.0);
             if ui
                 .add_enabled(
-                    self.can_start_operation(),
-                    egui::Button::new(if vapor_installer::standalone::active_version()
-                        .ok()
-                        .flatten()
-                        .is_some()
+                    self.can_start_operation()
+                        && self.selected_root_path().is_some(),
+                    egui::Button::new("Use this existing Vapor folder"),
+                )
+                .clicked()
+            {
+                self.select_existing_standalone_root();
+            }
+            if ui
+                .add_enabled(
+                    self.can_start_operation()
+                        && self.selected_root_path().is_some(),
+                    egui::Button::new(if selected_root.as_deref().and_then(|root| vapor_installer::standalone::active_version_at(root).ok().flatten()).is_some()
                     {
                         "Install updates"
                     } else {
@@ -433,10 +536,7 @@ impl InstallerApp {
             if ui
                 .add_enabled(
                     self.can_start_operation()
-                        && vapor_installer::standalone::active_version()
-                            .ok()
-                            .flatten()
-                            .is_some(),
+                        && selected_root.as_deref().and_then(|root| vapor_installer::standalone::active_version_at(root).ok().flatten()).is_some(),
                     egui::Button::new("Repair Vapor"),
                 )
                 .clicked()
@@ -446,20 +546,14 @@ impl InstallerApp {
             if ui
                 .add_enabled(
                     self.can_start_operation()
-                        && vapor_installer::standalone::active_version()
-                            .ok()
-                            .flatten()
-                            .is_some(),
+                        && selected_root.as_deref().and_then(|root| vapor_installer::standalone::active_version_at(root).ok().flatten()).is_some(),
                     egui::Button::new("Open Vapor"),
                 )
                 .clicked()
             {
                 self.launch_standalone_release();
             }
-            if vapor_installer::standalone::active_version()
-                .ok()
-                .flatten()
-                .is_some()
+            if selected_root.as_deref().and_then(|root| vapor_installer::standalone::active_version_at(root).ok().flatten()).is_some()
                 && ui.button("Remove Vapor…").clicked()
             {
                 self.confirm_standalone_uninstall = true;
@@ -476,7 +570,7 @@ impl InstallerApp {
                 }
             }
             if self.standalone_bootstrap {
-                ui.small("Vapor installs under its own user-data location. This setup does not require Steam.");
+                ui.small("Vapor requires an explicit folder selection. It will not choose a drive or create a partition for you.");
             }
         });
     }
@@ -1031,11 +1125,15 @@ impl eframe::App for InstallerApp {
                         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                     if self.installation.is_none() {
-                        self.installation = vapor_core::VaporInstallation::default_home_root()
+                        self.installation = self.selected_root_path().and_then(|root| {
+                            let entrypoint =
+                                vapor_installer::standalone::active_entrypoint_at(&root).ok()?;
+                            let release_root = entrypoint.parent()?.parent()?.parent()?;
+                            vapor_core::VaporInstallation::from_explicit_root(
+                                release_root.to_path_buf(),
+                            )
                             .ok()
-                            .and_then(|root| {
-                                vapor_core::VaporInstallation::from_explicit_root(root).ok()
-                            });
+                        });
                     }
                 }
                 Err(error) => self.status = error,
@@ -1184,7 +1282,7 @@ impl eframe::App for InstallerApp {
                 .collapsible(false)
                 .resizable(false)
                 .show(ui.ctx(), |ui| {
-                    ui.label("This removes the installed Vapor program versions and their shell integration. Your Vapor settings, caches, logs, saves, and authored source checkouts remain.");
+                    ui.label("This removes the installed Vapor program versions and cleans up legacy shell/PATH entries. Your Vapor settings, caches, logs, saves, and authored source checkouts remain.");
                     ui.horizontal(|ui| {
                         if ui.button("Cancel").clicked() {
                             self.confirm_standalone_uninstall = false;
@@ -1203,8 +1301,12 @@ impl eframe::App for InstallerApp {
                 .show(ui.ctx(), |ui| {
                     ui.label("This permanently removes Vapor's installed releases, settings, caches, logs, game-specific saves, and registered source checkouts. Steam-managed Loo-Cast stays installed.");
                     if let Some(plan) = &self.vapor_data_erasure_plan {
-                        ui.label("Vapor User Data to remove:");
+                        ui.label("Selected Vapor root to erase:");
                         ui.monospace(plan.user_data_root.display().to_string());
+                        if let Some(locator) = &plan.root_locator_to_remove {
+                            ui.label("External launcher pointer to remove:");
+                            ui.monospace(locator.display().to_string());
+                        }
                         if !plan.legacy_vapor_roots.is_empty() {
                             ui.label("Verified legacy Vapor homes to remove:");
                             for path in &plan.legacy_vapor_roots {

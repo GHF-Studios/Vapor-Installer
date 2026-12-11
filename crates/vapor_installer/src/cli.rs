@@ -1,7 +1,10 @@
 //! Precompiled command-line front-end for Vapor app-root maintenance and workflows.
 
 use crate::script_bridge::{self, ToolScript};
-use std::{env, path::PathBuf};
+use std::{
+    env,
+    path::{Path, PathBuf},
+};
 
 #[derive(Debug, Default)]
 struct ToolOptions {
@@ -80,12 +83,13 @@ pub fn help_text() -> String {
         "",
         "Usage",
         "  vapor-installer status [--app-root PATH]",
-        "  vapor-installer app install [--channel CHANNEL | --bundle DIRECTORY]",
-        "  vapor-installer app update [--channel CHANNEL | --bundle DIRECTORY]",
-        "  vapor-installer app repair [--bundle DIRECTORY]",
-        "  vapor-installer app versions",
-        "  vapor-installer app activate VERSION",
-        "  vapor-installer app uninstall --confirm",
+        "  vapor-installer app install --root DIRECTORY [--channel CHANNEL | --bundle DIRECTORY]",
+        "  vapor-installer app select-root --root DIRECTORY",
+        "  vapor-installer app update [--root DIRECTORY] [--channel CHANNEL | --bundle DIRECTORY]",
+        "  vapor-installer app repair [--root DIRECTORY] [--bundle DIRECTORY]",
+        "  vapor-installer app versions [--root DIRECTORY]",
+        "  vapor-installer app activate VERSION [--root DIRECTORY]",
+        "  vapor-installer app uninstall [--root DIRECTORY] --confirm",
         "  vapor-installer app erase-all [--confirm]",
         "  vapor-installer install [--app-root PATH] [--dry-run]",
         "  vapor-installer repair [--app-root PATH] [--dry-run]",
@@ -110,7 +114,7 @@ pub fn help_text() -> String {
         "  vapor-installer pre-uninstall",
         "",
         "Runtime shape",
-        "  `app` manages independently versioned Vapor releases in canonical Vapor User Data and does not require a Steam app root or developer tools.",
+        "  `app` manages independently versioned Vapor releases under the explicitly selected Vapor root and does not require a Steam app root or developer tools.",
         "  `dev-env install` reconciles the full Developer role; `toolchain install` prepares only Vapor-managed Rust/Cargo and declared cross-target linkers without changing role.",
     ]
     .join("\n")
@@ -182,17 +186,51 @@ fn run_role(args: Vec<String>) -> Result<(), String> {
 
 fn run_standalone_app(mut args: Vec<String>, handoff_worker: bool) -> Result<(), String> {
     let command = take_subcommand(&mut args)
-        .ok_or_else(|| "usage: vapor-installer app <install|update|repair|versions|activate|uninstall|erase-all>".to_owned())?;
+        .ok_or_else(|| "usage: vapor-installer app <install|update|repair|select-root|versions|activate|uninstall|erase-all>".to_owned())?;
     match command.as_str() {
+        "select-root" => {
+            if handoff_worker {
+                return Err("--handoff-worker is not valid for app select-root".to_owned());
+            }
+            let root = take_vapor_root(&mut args)?.ok_or_else(|| {
+                "app select-root requires `--root` with an absolute folder path".to_owned()
+            })?;
+            reject_positionals(&args, "app select-root")?;
+            let report = crate::standalone::select_existing_root_at(&root)?;
+            println!(
+                "Vapor {} at {} is selected for external launchers. No files were moved or downloaded.",
+                report.version,
+                report.root.display()
+            );
+            if let Some(previous) = report.previous_root {
+                println!(
+                    "Previous root remains intact at {}; select it again to roll back launcher selection.",
+                    previous.display()
+                );
+            }
+            Ok(())
+        }
         "install" | "update" => {
             if handoff_worker {
                 return Err(
                     "--handoff-worker is only valid for app repair or app uninstall".to_owned(),
                 );
             }
+            let root = take_vapor_root(&mut args)?;
+            if command == "install" && root.is_none() {
+                return Err(
+                    "first install requires `--root` with an absolute folder path".to_owned(),
+                );
+            }
             let report = match parse_release_source(args)? {
-                ReleaseSource::Channel(channel) => crate::standalone::install_latest(&channel)?,
-                ReleaseSource::Bundle(path) => crate::standalone::install_bundle(&path)?,
+                ReleaseSource::Channel(channel) => match root.as_deref() {
+                    Some(root) => crate::standalone::install_latest_at(&channel, root)?,
+                    None => crate::standalone::install_latest(&channel)?,
+                },
+                ReleaseSource::Bundle(path) => match root.as_deref() {
+                    Some(root) => crate::standalone::install_bundle_at(&path, root)?,
+                    None => crate::standalone::install_bundle(&path)?,
+                },
             };
             println!(
                 "Vapor {} is active from {} ({} / {}).{}",
@@ -209,13 +247,14 @@ fn run_standalone_app(mut args: Vec<String>, handoff_worker: bool) -> Result<(),
             Ok(())
         }
         "repair" => {
+            let root = take_vapor_root(&mut args)?;
             let source = parse_release_source(args)?;
             if let ReleaseSource::Channel(channel) = &source {
                 if channel != "stable" {
                     return Err("app repair only supports the stable release channel".to_owned());
                 }
             }
-            if !handoff_worker {
+            if !handoff_worker && root.as_deref().map_or(true, current_process_is_under_root) {
                 let bundle = match &source {
                     ReleaseSource::Bundle(path) => Some(path.as_path()),
                     ReleaseSource::Channel(_) => None,
@@ -223,6 +262,7 @@ fn run_standalone_app(mut args: Vec<String>, handoff_worker: bool) -> Result<(),
                 if let Some(log) = crate::standalone::schedule_maintenance_handoff(
                     crate::standalone::StandaloneMaintenanceAction::Repair,
                     bundle,
+                    root.as_deref(),
                 )? {
                     println!(
                         "Repair will finish after this Vapor process closes. Result log: {}",
@@ -231,9 +271,15 @@ fn run_standalone_app(mut args: Vec<String>, handoff_worker: bool) -> Result<(),
                     return Ok(());
                 }
             }
-            let report = match source {
-                ReleaseSource::Channel(_) => crate::standalone::repair_latest()?,
-                ReleaseSource::Bundle(path) => crate::standalone::repair_bundle(&path)?,
+            let report = match (source, root.as_deref()) {
+                (ReleaseSource::Channel(_), Some(root)) => {
+                    crate::standalone::repair_latest_at(root)?
+                }
+                (ReleaseSource::Bundle(path), Some(root)) => {
+                    crate::standalone::repair_bundle_at(&path, root)?
+                }
+                (ReleaseSource::Channel(_), None) => crate::standalone::repair_latest()?,
+                (ReleaseSource::Bundle(path), None) => crate::standalone::repair_bundle(&path)?,
             };
             println!(
                 "Vapor {} was repaired and activated at {}.",
@@ -243,9 +289,16 @@ fn run_standalone_app(mut args: Vec<String>, handoff_worker: bool) -> Result<(),
             Ok(())
         }
         "versions" => {
+            let root = take_vapor_root(&mut args)?;
             reject_positionals(&args, "app versions")?;
-            let active = crate::standalone::active_version()?;
-            let versions = crate::standalone::installed_versions()?;
+            let active = match root.as_deref() {
+                Some(root) => crate::standalone::active_version_at(root)?,
+                None => crate::standalone::active_version()?,
+            };
+            let versions = match root.as_deref() {
+                Some(root) => crate::standalone::installed_versions_at(root)?,
+                None => crate::standalone::installed_versions()?,
+            };
             if versions.is_empty() {
                 println!("No standalone Vapor releases are installed.");
             } else {
@@ -264,20 +317,25 @@ fn run_standalone_app(mut args: Vec<String>, handoff_worker: bool) -> Result<(),
             Ok(())
         }
         "activate" => {
+            let root = take_vapor_root(&mut args)?;
             let version = single_positional_value(&args)
                 .ok_or_else(|| "usage: vapor-installer app activate VERSION".to_owned())?;
-            let path = crate::standalone::activate_installed_version(version)?;
+            let path = match root.as_deref() {
+                Some(root) => crate::standalone::activate_installed_version_at(root, version)?,
+                None => crate::standalone::activate_installed_version(version)?,
+            };
             println!("Vapor {version} is active: {}", path.display());
             Ok(())
         }
         "uninstall" => {
+            let root = take_vapor_root(&mut args)?;
             if handoff_worker {
                 if args.as_slice() != ["--confirm"] {
                     return Err("maintenance worker uninstall requires --confirm".to_owned());
                 }
                 let preserved = crate::standalone::uninstall_app()?;
                 println!(
-                    "Vapor program versions and shell integration were removed. User data and source were preserved."
+                    "Vapor program versions were removed. User data and source were preserved; legacy shell/PATH integration was cleaned up."
                 );
                 for path in preserved {
                     println!("Preserved unrecognized app entry: {}", path.display());
@@ -287,9 +345,23 @@ fn run_standalone_app(mut args: Vec<String>, handoff_worker: bool) -> Result<(),
             if args.as_slice() != ["--confirm"] {
                 return Err("No data was removed. Repeat `vapor-installer app uninstall --confirm` to remove Vapor's installed program versions while preserving user data and source.".to_owned());
             }
+            if !uninstall_requires_handoff(root.as_deref()) {
+                let preserved = match root.as_deref() {
+                    Some(root) => crate::standalone::uninstall_app_at(root)?,
+                    None => crate::standalone::uninstall_app()?,
+                };
+                println!(
+                    "Vapor program versions were removed. User data and source were preserved; legacy shell/PATH integration was cleaned up."
+                );
+                for path in preserved {
+                    println!("Preserved unrecognized app entry: {}", path.display());
+                }
+                return Ok(());
+            }
             if let Some(log) = crate::standalone::schedule_maintenance_handoff(
                 crate::standalone::StandaloneMaintenanceAction::Uninstall,
                 None,
+                root.as_deref(),
             )? {
                 println!(
                     "Removal will finish after this Vapor process closes. Result log: {}",
@@ -299,7 +371,7 @@ fn run_standalone_app(mut args: Vec<String>, handoff_worker: bool) -> Result<(),
             }
             let preserved = crate::standalone::uninstall_app()?;
             println!(
-                "Vapor program versions and shell integration were removed. User data and source were preserved."
+                "Vapor program versions were removed. User data and source were preserved; legacy shell/PATH integration was cleaned up."
             );
             for path in preserved {
                 println!("Preserved unrecognized app entry: {}", path.display());
@@ -311,6 +383,60 @@ fn run_standalone_app(mut args: Vec<String>, handoff_worker: bool) -> Result<(),
             "unknown app subcommand '{other}'; use install, update, repair, versions, activate, uninstall, or erase-all"
         )),
     }
+}
+
+fn current_process_is_under_root(root: &Path) -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|executable| vapor_product_layout::vapor_root_from_executable(&executable))
+        .and_then(|running_root| {
+            std::fs::canonicalize(root)
+                .ok()
+                .map(|selected_root| selected_root == running_root)
+        })
+        .unwrap_or(false)
+}
+
+fn uninstall_requires_handoff(root: Option<&Path>) -> bool {
+    root.map_or(true, current_process_is_under_root)
+}
+
+fn take_vapor_root(args: &mut Vec<String>) -> Result<Option<PathBuf>, String> {
+    let mut root = None;
+    let mut remaining = Vec::with_capacity(args.len());
+    let mut iter = args.drain(..);
+    while let Some(arg) = iter.next() {
+        if arg == "--root" {
+            if root.is_some() {
+                return Err("--root may only be specified once".to_owned());
+            }
+            let value = iter
+                .next()
+                .ok_or_else(|| "--root requires an absolute folder path".to_owned())?;
+            if value.starts_with("--") || value.is_empty() {
+                return Err("--root requires an absolute folder path".to_owned());
+            }
+            let path = PathBuf::from(value);
+            if vapor_product_layout::vapor_root_for(
+                cfg!(windows),
+                None,
+                None,
+                None,
+                None,
+                Some(&path),
+            )
+            .is_none()
+            {
+                return Err("--root must be an absolute folder path".to_owned());
+            }
+            root = Some(path);
+        } else {
+            remaining.push(arg);
+        }
+    }
+    drop(iter);
+    *args = remaining;
+    Ok(root)
 }
 
 fn parse_release_source(args: Vec<String>) -> Result<ReleaseSource, String> {
@@ -382,10 +508,7 @@ fn erase_all(args: Vec<String>) -> Result<(), String> {
         None => vapor_core::VaporInstallation::discover(),
     }
     .map_err(|error| error.to_string())?;
-    println!(
-        "Vapor User Data: {}",
-        installation.user_data_root().display()
-    );
+    println!("Vapor root: {}", installation.user_data_root().display());
     if let Ok(state) = vapor_core::source_state(&installation) {
         let registered_root = state
             .superworkspace
@@ -431,17 +554,29 @@ fn erase_all(args: Vec<String>) -> Result<(), String> {
     Ok(())
 }
 
-fn erase_standalone_vapor_data(args: Vec<String>) -> Result<(), String> {
+fn erase_standalone_vapor_data(mut args: Vec<String>) -> Result<(), String> {
+    let root = take_vapor_root(&mut args)?;
     let confirmed = match args.as_slice() {
         [] => false,
         [flag] if flag == "--confirm" => true,
-        _ => return Err("usage: vapor-installer app erase-all [--confirm]".to_owned()),
+        _ => {
+            return Err(
+                "usage: vapor-installer app erase-all [--root DIRECTORY] [--confirm]".to_owned(),
+            );
+        }
     };
-    let plan = vapor_core::plan_vapor_data_erasure().map_err(|error| error.to_string())?;
-    println!(
-        "Vapor User Data to erase: {}",
-        plan.user_data_root.display()
-    );
+    let plan = match root.as_deref() {
+        Some(root) => vapor_core::plan_vapor_data_erasure_for_root(root),
+        None => vapor_core::plan_vapor_data_erasure(),
+    }
+    .map_err(|error| error.to_string())?;
+    println!("Vapor root to erase: {}", plan.user_data_root.display());
+    if let Some(locator) = &plan.root_locator_to_remove {
+        println!(
+            "External Steam/launcher root locator to remove: {}",
+            locator.display()
+        );
+    }
     for path in &plan.legacy_vapor_roots {
         println!("Verified legacy Vapor home to erase: {}", path.display());
     }
@@ -469,7 +604,7 @@ fn erase_standalone_vapor_data(args: Vec<String>) -> Result<(), String> {
     let report =
         vapor_core::erase_all_vapor_data_from_plan(&plan).map_err(|error| error.to_string())?;
     println!(
-        "Vapor User Data and registered source checkouts were erased. Steam-managed Loo-Cast remains installed."
+        "Vapor root data and registered source checkouts were erased. Steam-managed Loo-Cast remains installed."
     );
     for path in report.preserved_superworkspace_entries {
         println!("Preserved neighboring entry: {}", path.display());
@@ -504,7 +639,9 @@ fn run_toolchain(mut args: Vec<String>) -> Result<(), String> {
     };
     match command.as_str() {
         "install" if args.as_slice() == ["--dry-run"] => {
-            println!("dry-run: would install Rust/Cargo and cross tools in Vapor User Data");
+            println!(
+                "dry-run: would install Rust/Cargo and cross tools in the selected Vapor root"
+            );
             Ok(())
         }
         "install" if args.is_empty() => script_bridge::install_managed_toolchain(),
@@ -522,10 +659,10 @@ fn run_superworkspace(mut args: Vec<String>) -> Result<(), String> {
     match command.as_str() {
         "create" => {
             let options = parse_workspace_options(args)?;
-            let root = options
-                .path
-                .or_else(|| single_positional_path(&options.positionals))
-                .unwrap_or_else(canonical_superworkspace_root);
+            let root = resolve_superworkspace_create_root(
+                &options,
+                crate::standalone::selected_vapor_root(),
+            )?;
             if options.dry_run {
                 println!("dry-run: would create SuperWorkspace at {}", root.display());
                 return Ok(());
@@ -534,6 +671,18 @@ fn run_superworkspace(mut args: Vec<String>) -> Result<(), String> {
         }
         other => Err(format!("unknown superworkspace subcommand '{other}'")),
     }
+}
+
+fn resolve_superworkspace_create_root(
+    options: &WorkspaceOptions,
+    selected_vapor_root: Option<PathBuf>,
+) -> Result<PathBuf, String> {
+    options
+        .path
+        .clone()
+        .or_else(|| single_positional_path(&options.positionals))
+        .or(selected_vapor_root)
+        .ok_or_else(|| "choose a Vapor root first or pass --path for the Superworkspace".to_owned())
 }
 
 fn run_source(mut args: Vec<String>) -> Result<(), String> {
@@ -682,7 +831,7 @@ fn repair(options: ToolOptions) -> Result<(), String> {
 fn uninstall(options: ToolOptions) -> Result<(), String> {
     if options.dry_run {
         println!(
-            "dry-run: would uninstall the selected Vapor app instance while preserving User Data and authored source"
+            "dry-run: would uninstall the selected Vapor app instance while preserving the Vapor root and authored source"
         );
         return Ok(());
     }
@@ -775,14 +924,6 @@ fn parse_workspace_options(args: Vec<String>) -> Result<WorkspaceOptions, String
     Ok(options)
 }
 
-fn canonical_superworkspace_root() -> PathBuf {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .map(|home| home.join("Vapor"))
-        .unwrap_or_else(|| PathBuf::from("Vapor"))
-}
-
 fn single_positional_path(positionals: &[String]) -> Option<PathBuf> {
     single_positional_value(positionals).map(PathBuf::from)
 }
@@ -809,17 +950,39 @@ fn print_help() {
 
 #[cfg(test)]
 mod ide_command_tests {
-    use super::{ReleaseSource, help_text, parse_release_source, run_ide};
+    use super::{
+        ReleaseSource, WorkspaceOptions, help_text, parse_release_source,
+        resolve_superworkspace_create_root, run_ide, take_vapor_root, uninstall_requires_handoff,
+    };
     use std::path::PathBuf;
 
     #[test]
     fn ide_help_exposes_status_sync_and_repair() {
         let help = help_text();
-        assert!(help.contains("app install [--channel CHANNEL | --bundle DIRECTORY]"));
-        assert!(help.contains("app repair [--bundle DIRECTORY]"));
+        assert!(
+            help.contains("app install --root DIRECTORY [--channel CHANNEL | --bundle DIRECTORY]")
+        );
+        assert!(help.contains("app repair [--root DIRECTORY] [--bundle DIRECTORY]"));
+        assert!(help.contains("app select-root --root DIRECTORY"));
         assert!(help.contains("vapor-installer ide status"));
         assert!(help.contains("vapor-installer ide sync"));
         assert!(help.contains("vapor-installer ide repair"));
+    }
+
+    #[test]
+    fn default_superworkspace_is_the_selected_vapor_root_with_sources_below_it() {
+        let selected_root = PathBuf::from("/mnt/storage_alpha/Vapor");
+        let superworkspace = resolve_superworkspace_create_root(
+            &WorkspaceOptions::default(),
+            Some(selected_root.clone()),
+        )
+        .expect("selected root resolves as the default Superworkspace");
+
+        assert_eq!(superworkspace, selected_root);
+        assert_eq!(
+            superworkspace.join("sources/Vapor-Client"),
+            PathBuf::from("/mnt/storage_alpha/Vapor/sources/Vapor-Client")
+        );
     }
 
     #[test]
@@ -865,6 +1028,31 @@ mod ide_command_tests {
     }
 
     #[test]
+    fn standalone_install_root_is_required_to_be_absolute_and_is_removed_before_source_parsing() {
+        let mut args = vec![
+            "--root".to_owned(),
+            "/mnt/Big Fat 1TB Storage/Vapor".to_owned(),
+            "--channel".to_owned(),
+            "stable".to_owned(),
+        ];
+        assert_eq!(
+            take_vapor_root(&mut args).unwrap(),
+            Some(PathBuf::from("/mnt/Big Fat 1TB Storage/Vapor"))
+        );
+        assert_eq!(
+            parse_release_source(args).unwrap(),
+            ReleaseSource::Channel("stable".to_owned())
+        );
+
+        let mut relative = vec!["--root".to_owned(), "Vapor".to_owned()];
+        assert!(
+            take_vapor_root(&mut relative)
+                .unwrap_err()
+                .contains("absolute folder path")
+        );
+    }
+
+    #[test]
     fn standalone_release_install_rejects_repeated_sources_and_missing_values() {
         assert_eq!(
             parse_release_source(vec![
@@ -890,5 +1078,10 @@ mod ide_command_tests {
             parse_release_source(vec!["--bundle".to_owned(), "--channel".to_owned()]).unwrap_err(),
             "--bundle requires a directory"
         );
+    }
+
+    #[test]
+    fn uninstall_without_explicit_root_uses_detached_handoff() {
+        assert!(uninstall_requires_handoff(None));
     }
 }
