@@ -242,6 +242,7 @@ impl InstallerApp {
         thread::spawn(move || {
             let result = match vapor_installer::standalone::schedule_maintenance_handoff(
                 vapor_installer::standalone::StandaloneMaintenanceAction::Repair,
+                None,
             ) {
                 Ok(Some(log)) => Ok(InstallerTaskResult {
                     message: format!(
@@ -271,6 +272,7 @@ impl InstallerApp {
         thread::spawn(move || {
             let result = match vapor_installer::standalone::schedule_maintenance_handoff(
                 vapor_installer::standalone::StandaloneMaintenanceAction::Uninstall,
+                None,
             ) {
                 Ok(Some(log)) => Ok(InstallerTaskResult {
                     message: format!("Removal was handed off. Vapor will close and finish removing its program files; result log: {}", log.display()),

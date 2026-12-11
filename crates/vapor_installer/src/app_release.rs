@@ -256,7 +256,7 @@ pub fn verify_manifest(
             | LEGACY_MANAGED_GIT_MANIFEST_SCHEMA
             | MANAGED_OPENSSH_MANIFEST_SCHEMA
     ) || (manifest.schema != MANAGED_OPENSSH_MANIFEST_SCHEMA
-            && manifest.managed_openssh.is_some())
+        && manifest.managed_openssh.is_some())
         || (manifest.schema == MANAGED_OPENSSH_MANIFEST_SCHEMA
             && manifest.managed_openssh.is_none())
     {
