@@ -182,8 +182,8 @@ Steam-owned root `App.vapor.toml`, which contains Loo-Cast product metadata.
 
 On both Linux and Windows the product path is `<selected-root>/apps/vapor`.
 Releases are stored under `releases/` and the active version is an atomically
-replaced pointer. `VAPOR_USER_DATA_ROOT` is accepted only as a legacy alias for
-`VAPOR_ROOT`; it is not a separate canonical data tree. The current stable feed,
+replaced pointer. `VAPOR_ROOT` is the only explicit root environment variable.
+The current stable feed,
 rather than this source checkout, determines which signed setup release is
 downloadable.
 
