@@ -508,7 +508,7 @@ fn erase_all(args: Vec<String>) -> Result<(), String> {
         None => vapor_core::VaporInstallation::discover(),
     }
     .map_err(|error| error.to_string())?;
-    println!("Vapor root: {}", installation.user_data_root().display());
+    println!("Vapor root: {}", installation.vapor_root().display());
     if let Ok(state) = vapor_core::source_state(&installation) {
         let registered_root = state
             .superworkspace
@@ -570,7 +570,7 @@ fn erase_standalone_vapor_data(mut args: Vec<String>) -> Result<(), String> {
         None => vapor_core::plan_vapor_data_erasure(),
     }
     .map_err(|error| error.to_string())?;
-    println!("Vapor root to erase: {}", plan.user_data_root.display());
+    println!("Vapor root to erase: {}", plan.vapor_root.display());
     if let Some(locator) = &plan.root_locator_to_remove {
         println!(
             "External Steam/launcher root locator to remove: {}",

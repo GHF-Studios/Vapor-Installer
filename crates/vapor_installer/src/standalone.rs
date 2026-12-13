@@ -504,7 +504,7 @@ pub fn schedule_maintenance_handoff(
 #[cfg(any(windows, test))]
 fn maintenance_root(explicit_root: Option<&Path>) -> Result<PathBuf, String> {
     let Some(root) = explicit_root else {
-        return vapor_product_layout::user_data_root()
+        return vapor_product_layout::vapor_root()
             .ok_or_else(|| "could not determine Vapor's selected root".to_owned());
     };
     let selected =
@@ -551,8 +551,8 @@ fn schedule_windows_maintenance_handoff(
     use std::os::windows::process::CommandExt;
 
     let bundle = absolute_bundle_path(bundle)?;
-    let user_data_root = maintenance_root(explicit_root)?;
-    let layout = StandaloneProductLayout::from_user_data_root(user_data_root.clone());
+    let vapor_root = maintenance_root(explicit_root)?;
+    let layout = StandaloneProductLayout::from_vapor_root(vapor_root.clone());
     let _ = layout.active_version().map_err(|error| error.to_string())?;
     let executable = std::env::current_exe()
         .map_err(|error| format!("could not identify the running Vapor executable: {error}"))?;
@@ -563,14 +563,14 @@ fn schedule_windows_maintenance_handoff(
     };
     let payload = maintenance_helper_payload(&bin_directory)?;
     assert_helper_payload_is_safe(&payload, &bin_directory)?;
-    let logs = user_data_root.join("logs");
-    let user_data_metadata = fs::symlink_metadata(&user_data_root)
+    let logs = vapor_root.join("logs");
+    let vapor_root_metadata = fs::symlink_metadata(&vapor_root)
         .map_err(|error| format!("could not inspect Vapor User Data: {error}"))?;
-    if user_data_metadata.file_type().is_symlink() || !user_data_metadata.is_dir() {
+    if vapor_root_metadata.file_type().is_symlink() || !vapor_root_metadata.is_dir() {
         return Err("Vapor User Data is not a real directory".to_owned());
     }
     create_managed_directory(&logs, "Vapor maintenance logs")?;
-    let handoff_root = user_data_root.join("tmp");
+    let handoff_root = vapor_root.join("tmp");
     create_managed_directory(&handoff_root, "Vapor maintenance staging")?;
 
     let (stage, log_path) = create_maintenance_handoff_directory(&handoff_root, &logs)?;
@@ -591,7 +591,7 @@ fn schedule_windows_maintenance_handoff(
             &ready,
             &stage,
             &log_path,
-            &user_data_root,
+            &vapor_root,
             bundle.as_deref(),
         );
         fs::write(&script_path, script)
@@ -1558,25 +1558,25 @@ fn ensure_product_root(layout: &StandaloneProductLayout) -> Result<(), String> {
     let parent = root
         .parent()
         .ok_or_else(|| "Vapor product path has no parent".to_owned())?;
-    let user_data_root = parent
+    let vapor_root = parent
         .parent()
         .ok_or_else(|| "Vapor User Data path has no parent".to_owned())?;
-    fs::create_dir_all(user_data_root).map_err(|error| {
+    fs::create_dir_all(vapor_root).map_err(|error| {
         format!(
             "could not create Vapor User Data directory {}: {error}",
-            user_data_root.display()
+            vapor_root.display()
         )
     })?;
-    let metadata = fs::symlink_metadata(user_data_root).map_err(|error| {
+    let metadata = fs::symlink_metadata(vapor_root).map_err(|error| {
         format!(
             "could not inspect Vapor User Data directory {}: {error}",
-            user_data_root.display()
+            vapor_root.display()
         )
     })?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
         return Err(format!(
             "Vapor User Data path is not a real directory: {}",
-            user_data_root.display()
+            vapor_root.display()
         ));
     }
     create_managed_directory(parent, "Vapor apps")?;

@@ -142,7 +142,7 @@ pub fn developer_setup_status_for_installation(
             "  App instance: {}",
             inventory.roots.app_instance_root.display()
         ),
-        format!("  Vapor root: {}", inventory.roots.user_data.display()),
+        format!("  Vapor root: {}", inventory.roots.vapor_root.display()),
         format!("  Role: {}", inventory.role.role),
         "  Managed tools:".to_owned(),
     ];

@@ -397,7 +397,7 @@ impl InstallerApp {
                 InstallerTaskResult {
                     message: format!(
                         "Vapor data was erased from {}. Steam-managed Loo-Cast was left installed.{}",
-                        report.user_data_root.display(),
+                        report.vapor_root.display(),
                         if report.preserved_superworkspace_entries.is_empty() {
                             String::new()
                         } else {
@@ -1302,7 +1302,7 @@ impl eframe::App for InstallerApp {
                     ui.label("This permanently removes Vapor's installed releases, settings, caches, logs, game-specific saves, and registered source checkouts. Steam-managed Loo-Cast stays installed.");
                     if let Some(plan) = &self.vapor_data_erasure_plan {
                         ui.label("Selected Vapor root to erase:");
-                        ui.monospace(plan.user_data_root.display().to_string());
+                        ui.monospace(plan.vapor_root.display().to_string());
                         if let Some(locator) = &plan.root_locator_to_remove {
                             ui.label("External launcher pointer to remove:");
                             ui.monospace(locator.display().to_string());
