@@ -154,8 +154,8 @@ fn select_existing_root_for_home(root: &Path, home: &Path) -> Result<RootSelecti
     }
 
     let previous_root = vapor_product_layout::read_registered_vapor_root_at(home);
-    vapor_product_layout::write_registered_vapor_root_at(home, &root)
-        .map_err(|error| format!("could not update the external Vapor root locator: {error}"))?;
+    register_root_for_external_launchers_at(home, &root)
+        .map_err(|error| format!("could not register the external Vapor launcher: {error}"))?;
     Ok(RootSelectionReport {
         root,
         version,
@@ -992,11 +992,202 @@ fn register_root_for_current_user(root: &Path) -> Result<(), String> {
 }
 
 fn register_root_for_external_launchers_at(home: &Path, root: &Path) -> Result<(), String> {
+    register_stable_launcher(home)?;
     vapor_product_layout::write_registered_vapor_root_at(home, root).map_err(|error| {
         format!(
             "Vapor installed successfully, but its external launcher root pointer could not be updated: {error}"
         )
     })
+}
+
+/// Register one stable user command which resolves the currently selected root
+/// at launch time. Never pin PATH to a particular drive or Vapor release.
+fn register_stable_launcher(home: &Path) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        const LAUNCHER: &str =
+            include_str!("../../../../resources/vapor/shell-scripts/linux/vapor-launch.sh");
+        let destination = home.join(".local/bin/vapor");
+        write_managed_launcher(
+            &destination,
+            LAUNCHER,
+            "#!/bin/sh\n# Vapor managed launcher",
+        )?;
+        update_unix_profile(home.join(".profile"))?;
+        let bash_profile = home.join(".bash_profile");
+        if bash_profile.exists() {
+            update_unix_profile(bash_profile)?;
+        }
+        let bashrc = home.join(".bashrc");
+        if bashrc.exists() {
+            update_unix_profile(bashrc)?;
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        const LAUNCHER: &str =
+            include_str!("../../../../resources/vapor/shell-scripts/windows/vapor-launch.cmd");
+        let destination = home.join(".local/bin/vapor.cmd");
+        write_managed_launcher(
+            &destination,
+            LAUNCHER,
+            "@echo off\r\nREM Vapor managed launcher",
+        )?;
+        if register_windows_user_path(&home.join(".local/bin"))? {
+            let registration = home.join(".local/bin/.vapor-path-owned");
+            if let Err(error) = write_managed_launcher(
+                &registration,
+                "Vapor owns this PATH entry.\n",
+                "Vapor owns this PATH entry.",
+            ) {
+                let rollback = remove_windows_user_path_entry(&home.join(".local/bin"));
+                return Err(match rollback {
+                    Ok(()) => format!(
+                        "could not record Vapor PATH ownership; the new PATH entry was rolled back: {error}"
+                    ),
+                    Err(rollback) => format!(
+                        "could not record Vapor PATH ownership: {error}; rollback also failed: {rollback}"
+                    ),
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn write_managed_launcher(
+    path: &Path,
+    contents: &str,
+    ownership_header: &str,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
+    }
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+            return Err(format!(
+                "refusing to replace non-regular launcher path {}",
+                path.display()
+            ));
+        }
+        Ok(_) => {
+            let existing = fs::read_to_string(path)
+                .map_err(|error| format!("could not read {}: {error}", path.display()))?;
+            if existing != contents && !existing.starts_with(ownership_header) {
+                return Err(format!(
+                    "{} already exists and is not a Vapor-managed launcher; it was preserved",
+                    path.display()
+                ));
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("could not inspect {}: {error}", path.display())),
+    }
+    fs::write(path, contents)
+        .map_err(|error| format!("could not write {}: {error}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+            .map_err(|error| format!("could not make {} executable: {error}", path.display()))?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn update_unix_profile(path: PathBuf) -> Result<(), String> {
+    const START: &str = "# >>> Vapor managed PATH >>>";
+    const END: &str = "# <<< Vapor managed PATH <<<";
+    const BLOCK: &str = "# >>> Vapor managed PATH >>>\ncase \":$PATH:\" in *\":$HOME/.local/bin:\"*) ;; *) export PATH=\"$HOME/.local/bin:$PATH\" ;; esac\n# <<< Vapor managed PATH <<<";
+    let mut contents = match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+            return Err(format!(
+                "refusing to edit non-regular shell profile {}",
+                path.display()
+            ));
+        }
+        Ok(_) => fs::read_to_string(&path)
+            .map_err(|error| format!("could not read {}: {error}", path.display()))?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(format!("could not inspect {}: {error}", path.display())),
+    };
+
+    let lines = contents.lines().collect::<Vec<_>>();
+    let mut filtered = Vec::with_capacity(lines.len());
+    let mut inside = false;
+    for line in lines {
+        if line == START {
+            if inside {
+                return Err(format!("nested Vapor PATH markers in {}", path.display()));
+            }
+            inside = true;
+            continue;
+        }
+        if inside {
+            if line == END {
+                inside = false;
+            }
+            continue;
+        }
+        filtered.push(line);
+    }
+    if inside {
+        return Err(format!(
+            "unterminated Vapor PATH block in {}",
+            path.display()
+        ));
+    }
+    contents = filtered.join("\n");
+    while contents.ends_with('\n') {
+        contents.pop();
+    }
+    if !contents.is_empty() {
+        contents.push_str("\n");
+    }
+    contents.push_str(BLOCK);
+    contents.push('\n');
+    fs::write(&path, contents)
+        .map_err(|error| format!("could not update {}: {error}", path.display()))
+}
+
+#[cfg(windows)]
+fn register_windows_user_path(bin: &Path) -> Result<bool, String> {
+    use std::process::Command;
+    let script = "$bin = $env:VAPOR_USER_BIN; $old = [Environment]::GetEnvironmentVariable('Path', 'User'); $parts = @($old -split ';' | Where-Object { $_ -ne '' }); if (-not ($parts | Where-Object { [string]::Equals($_.TrimEnd('\\'), $bin.TrimEnd('\\'), [StringComparison]::OrdinalIgnoreCase) })) { $parts = @($bin) + $parts; [Environment]::SetEnvironmentVariable('Path', ($parts -join ';'), 'User'); Write-Output 'added' } else { Write-Output 'existing' }";
+    let output = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("VAPOR_USER_BIN", bin)
+        .output()
+        .map_err(|error| format!("could not update the current user's PATH: {error}"))?;
+    if !output.status.success() {
+        return Err("could not update the current user's PATH".to_owned());
+    }
+    Ok(windows_path_entry_was_added(&String::from_utf8_lossy(
+        &output.stdout,
+    )))
+}
+
+#[cfg(windows)]
+fn remove_windows_user_path_entry(bin: &Path) -> Result<(), String> {
+    use std::process::Command;
+    let script = "$bin = [IO.Path]::GetFullPath($env:VAPOR_USER_BIN).TrimEnd([char[]]@([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar)); $old = [Environment]::GetEnvironmentVariable('Path', 'User'); $parts = @($old -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }); $kept = @($parts | Where-Object { $entry = $_; try { $entry = [IO.Path]::GetFullPath($_).TrimEnd([char[]]@([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar)) } catch { }; -not [string]::Equals($entry, $bin, [StringComparison]::OrdinalIgnoreCase) }); [Environment]::SetEnvironmentVariable('Path', ($kept -join ';'), 'User')";
+    let output = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("VAPOR_USER_BIN", bin)
+        .output()
+        .map_err(|error| format!("could not roll back the current user's PATH entry: {error}"))?;
+    if !output.status.success() {
+        return Err("PowerShell could not roll back the current user's PATH entry".to_owned());
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn windows_path_entry_was_added(output: &str) -> bool {
+    output.lines().any(|line| line.trim() == "added")
 }
 
 fn get_bounded(client: &Client, url: &str, limit: u64) -> Result<Vec<u8>, String> {
@@ -1564,10 +1755,20 @@ mod tests {
         managed_release_bin_for_executable, powershell_literal,
         register_root_for_external_launchers_at, repair_bundle_at, select_existing_root_for_home,
         uninstall_app_at, verify_local_bundle, windows_maintenance_script,
+        windows_path_entry_was_added,
     };
     use semver::Version;
     use std::fs;
     use std::path::Path;
+
+    #[test]
+    fn windows_path_ownership_is_recorded_only_when_installer_added_the_entry() {
+        assert!(windows_path_entry_was_added("added\r\n"));
+        assert!(!windows_path_entry_was_added("existing\r\n"));
+        assert!(!windows_path_entry_was_added(
+            "warning: added elsewhere\r\n"
+        ));
+    }
 
     #[test]
     fn setup_registers_the_selected_root_for_launchers_outside_that_root() {
@@ -1581,6 +1782,16 @@ mod tests {
         fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(&root).unwrap();
         fs::write(
+            home.join(".profile"),
+            "# preserve this line\n# >>> Vapor managed PATH >>>\nexport VAPOR_HOME='/old/root/release'\nexport PATH=\"$VAPOR_HOME/bin:$PATH\"\n# <<< Vapor managed PATH <<<\n",
+        )
+        .unwrap();
+        fs::write(
+            home.join(".bash_profile"),
+            "# preserve login setup\n# >>> Vapor managed PATH >>>\nexport VAPOR_HOME='/old/root/release'\n# <<< Vapor managed PATH <<<\n",
+        )
+        .unwrap();
+        fs::write(
             root.join(vapor_product_layout::VAPOR_ROOT_MARKER_FILE_NAME),
             vapor_product_layout::VAPOR_ROOT_MARKER_CONTENT,
         )
@@ -1591,6 +1802,20 @@ mod tests {
             vapor_product_layout::read_registered_vapor_root_at(&home),
             Some(root.clone())
         );
+
+        #[cfg(target_os = "linux")]
+        {
+            let launcher = fs::read_to_string(home.join(".local/bin/vapor")).unwrap();
+            let profile = fs::read_to_string(home.join(".profile")).unwrap();
+            assert!(launcher.contains("$HOME/.vapor-root"));
+            assert!(profile.contains("# preserve this line"));
+            assert!(profile.contains("$HOME/.local/bin"));
+            assert!(!profile.contains("/old/root/release"));
+            let bash_profile = fs::read_to_string(home.join(".bash_profile")).unwrap();
+            assert!(bash_profile.contains("# preserve login setup"));
+            assert!(bash_profile.contains("$HOME/.local/bin"));
+            assert!(!bash_profile.contains("/old/root/release"));
+        }
 
         fs::remove_dir_all(parent).unwrap();
     }
