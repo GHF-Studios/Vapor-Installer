@@ -451,7 +451,8 @@ fn uninstall_app_with_layout(layout: StandaloneProductLayout) -> Result<Vec<Path
         Err(error) if error.kind() == io::ErrorKind::NotFound => false,
         Err(error) => return Err(format!("could not inspect active-version pointer: {error}")),
     };
-    let staging = layout.root().join("staging");
+    let staging =
+        vapor_product_layout::VaporRootLayout::from_root(layout.root().to_path_buf()).staging();
     match fs::symlink_metadata(&staging) {
         Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
             return Err(format!(
@@ -1733,7 +1734,8 @@ struct StageDirectory {
 
 impl StageDirectory {
     fn create(layout: &StandaloneProductLayout, version: &str) -> Result<Self, String> {
-        let parent = layout.root().join("staging");
+        let parent =
+            vapor_product_layout::VaporRootLayout::from_root(layout.root().to_path_buf()).staging();
         match fs::symlink_metadata(&parent) {
             Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
                 return Err(format!(
