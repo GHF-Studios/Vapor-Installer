@@ -20,6 +20,10 @@ use std::{
 use tar::{Archive, EntryType};
 use vapor_product_layout::{StandaloneProductLayout, current_platform_id, initialize_vapor_root};
 
+pub use vapor_core::root_relocation::{
+    VaporRootRelocationPreview, VaporRootRelocationProgress, VaporRootRelocationReport,
+};
+
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 const MAX_SIGNATURE_BYTES: u64 = 128;
 const MAX_ARCHIVE_ENTRIES: usize = 100_000;
@@ -29,6 +33,35 @@ static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
 /// Return the selected root from the running context or executable marker.
 pub fn selected_vapor_root() -> Option<PathBuf> {
     vapor_product_layout::vapor_root()
+}
+
+pub fn preview_root_relocation_at(
+    source: &Path,
+    destination: &Path,
+) -> Result<VaporRootRelocationPreview, String> {
+    vapor_core::root_relocation::preview_vapor_root_relocation(source, destination)
+        .map_err(|error| error.to_string())
+}
+
+pub fn relocate_root_at_with(
+    source: &Path,
+    destination: &Path,
+    apply: bool,
+    is_cancelled: impl FnMut() -> bool,
+    report_progress: impl FnMut(VaporRootRelocationProgress),
+) -> Result<VaporRootRelocationReport, String> {
+    let home = vapor_product_layout::user_home_directory().ok_or_else(|| {
+        "could not locate the user home for Vapor launcher registration".to_owned()
+    })?;
+    vapor_core::root_relocation::relocate_vapor_root_with(
+        source,
+        destination,
+        &home,
+        apply,
+        is_cancelled,
+        report_progress,
+    )
+    .map_err(|error| error.to_string())
 }
 
 /// Resolve the marker-owned root containing an executable.

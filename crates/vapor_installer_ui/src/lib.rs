@@ -1,7 +1,11 @@
 use eframe::egui;
 use std::{
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -31,6 +35,13 @@ pub struct InstallerApp {
     selected_role: vapor_core::VaporRole,
     selected_release: String,
     selected_vapor_root: String,
+    root_relocation_destination: String,
+    root_relocation_preview: Option<vapor_installer::standalone::VaporRootRelocationPreview>,
+    root_relocation_preview_receiver: Option<
+        mpsc::Receiver<Result<vapor_installer::standalone::VaporRootRelocationPreview, String>>,
+    >,
+    root_relocation_cancel: Option<Arc<AtomicBool>>,
+    confirm_root_relocation: Option<(PathBuf, PathBuf)>,
     standalone_bootstrap: bool,
 }
 
@@ -69,7 +80,9 @@ impl InstallerApp {
     }
 
     fn can_start_operation(&self) -> bool {
-        self.receiver.is_none() && self.ide_receiver.is_none()
+        self.receiver.is_none()
+            && self.ide_receiver.is_none()
+            && self.root_relocation_preview_receiver.is_none()
     }
 
     pub fn new(app_root: Option<PathBuf>) -> Self {
@@ -111,6 +124,11 @@ impl InstallerApp {
             selected_vapor_root: vapor_installer::standalone::selected_vapor_root()
                 .map(|root| root.display().to_string())
                 .unwrap_or_default(),
+            root_relocation_destination: String::new(),
+            root_relocation_preview: None,
+            root_relocation_preview_receiver: None,
+            root_relocation_cancel: None,
+            confirm_root_relocation: None,
             standalone_bootstrap: false,
         };
         app.refresh_role();
@@ -146,6 +164,11 @@ impl InstallerApp {
             selected_vapor_root: vapor_installer::standalone::selected_vapor_root()
                 .map(|root| root.display().to_string())
                 .unwrap_or_default(),
+            root_relocation_destination: String::new(),
+            root_relocation_preview: None,
+            root_relocation_preview_receiver: None,
+            root_relocation_cancel: None,
+            confirm_root_relocation: None,
             standalone_bootstrap: true,
         }
     }
@@ -273,6 +296,77 @@ impl InstallerApp {
                     role: None,
                     close_after_handoff: false,
                 }
+            });
+            let _ = sender.send(result);
+        });
+    }
+
+    fn preview_root_relocation(&mut self) {
+        let Some(source) = self.selected_root_path() else {
+            self.status = "Choose the current Vapor root first.".to_owned();
+            return;
+        };
+        let destination = PathBuf::from(self.root_relocation_destination.trim());
+        if self.root_relocation_destination.trim().is_empty() || !destination.is_absolute() {
+            self.status =
+                "Choose an absolute destination folder for the new Vapor root.".to_owned();
+            return;
+        }
+        let (sender, receiver) = mpsc::channel();
+        self.root_relocation_preview_receiver = Some(receiver);
+        self.root_relocation_preview = None;
+        self.status = "Estimating the full root copy size…".to_owned();
+        thread::spawn(move || {
+            let result =
+                vapor_installer::standalone::preview_root_relocation_at(&source, &destination);
+            let _ = sender.send(result);
+        });
+    }
+
+    fn start_root_relocation(&mut self, source: PathBuf, destination: PathBuf) {
+        let (sender, receiver) = mpsc::channel();
+        let (progress_sender, progress_receiver) = mpsc::channel();
+        let cancellation = Arc::new(AtomicBool::new(false));
+        let worker_cancellation = Arc::clone(&cancellation);
+        self.receiver = Some(receiver);
+        self.progress_receiver = Some(progress_receiver);
+        self.root_relocation_cancel = Some(cancellation);
+        self.status = "Copying and verifying the complete Vapor root…".to_owned();
+        thread::spawn(move || {
+            let mut last_reported = 0u64;
+            let result = vapor_installer::standalone::relocate_root_at_with(
+                &source,
+                &destination,
+                true,
+                || worker_cancellation.load(Ordering::Acquire),
+                |progress| {
+                    if progress.copied_bytes.saturating_sub(last_reported) >= 64 * 1024 * 1024
+                        || progress.copied_bytes == progress.total_bytes
+                    {
+                        last_reported = progress.copied_bytes;
+                        let percent = if progress.total_bytes == 0 {
+                            100
+                        } else {
+                            ((progress.copied_bytes.saturating_mul(100)
+                                / progress.total_bytes)
+                                .min(100)) as u8
+                        };
+                        let _ = progress_sender.send(format!(
+                            "Copying Vapor root: {percent}% ({:.1} / {:.1} GiB)",
+                            progress.copied_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                            progress.total_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+                        ));
+                    }
+                },
+            )
+            .map(|report| InstallerTaskResult {
+                message: format!(
+                    "Root copied and verified at {}. Future external launches use it; relaunch Vapor from the new root. The original remains at {}. Cargo may rebuild path-sensitive artifacts.",
+                    report.preview.destination_root.display(),
+                    report.preview.source_root.display()
+                ),
+                role: None,
+                close_after_handoff: false,
             });
             let _ = sender.send(result);
         });
@@ -448,7 +542,9 @@ impl InstallerApp {
                 "Install Vapor and its managed files below one folder you choose. This does not touch the Steam game or move existing source checkouts.",
             );
             ui.label("Vapor folder (absolute path; same layout on Linux and Windows)");
-            ui.text_edit_singleline(&mut self.selected_vapor_root);
+            if ui.text_edit_singleline(&mut self.selected_vapor_root).changed() {
+                self.root_relocation_preview = None;
+            }
             ui.small("Example: /mnt/Big Fat 1TB Storage/Vapor or E:\\Big Fat 1TB Storage\\Vapor");
             ui.small("After moving an existing Vapor folder, select it here to refresh Steam and other external launchers. The folder itself is not copied or changed.");
             let selected_root = self.selected_root_path();
@@ -572,7 +668,60 @@ impl InstallerApp {
             if self.standalone_bootstrap {
                 ui.small("Vapor requires an explicit folder selection. It will not choose a drive or create a partition for you.");
             }
+            self.draw_root_relocation(ui);
         });
+    }
+
+    fn draw_root_relocation(&mut self, ui: &mut egui::Ui) {
+        ui.separator();
+        ui.heading("Copy Vapor to another drive");
+        ui.label("Copy the entire selected root, verify it, then use it for future launches. The old root is retained.");
+        ui.label("New root (absolute folder path)");
+        let destination_changed = ui
+            .text_edit_singleline(&mut self.root_relocation_destination)
+            .changed();
+        if destination_changed {
+            self.root_relocation_preview = None;
+        }
+        ui.small("The estimate is a minimum; leave extra space for filesystem overhead. Close Vapor and managed child processes before copying.");
+        if ui
+            .add_enabled(
+                self.can_start_operation()
+                    && self.selected_root_path().is_some()
+                    && !self.root_relocation_destination.trim().is_empty(),
+                egui::Button::new("Estimate copy size"),
+            )
+            .clicked()
+        {
+            self.preview_root_relocation();
+        }
+        if let Some(preview) = &self.root_relocation_preview {
+            ui.label(format!(
+                "{} files, {} folders, at least {:.2} GiB.",
+                preview.file_count,
+                preview.directory_count,
+                preview.required_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+            ));
+            ui.small("Cargo may rebuild artifacts that contain the previous absolute path. Directory timestamps and full OS permission/ACL fidelity are not promised.");
+            let source_matches = self
+                .selected_root_path()
+                .and_then(|path| std::fs::canonicalize(path).ok())
+                .is_some_and(|path| path == preview.source_root);
+            let destination_matches =
+                PathBuf::from(self.root_relocation_destination.trim()) == preview.destination_root;
+            if ui
+                .add_enabled(
+                    self.can_start_operation() && source_matches && destination_matches,
+                    egui::Button::new("Copy, verify and use this root…"),
+                )
+                .clicked()
+            {
+                self.confirm_root_relocation = Some((
+                    preview.source_root.clone(),
+                    preview.destination_root.clone(),
+                ));
+            }
+        }
     }
 
     fn run_role_transition(&mut self, target: vapor_core::VaporRole, promote: bool) {
@@ -1107,13 +1256,51 @@ impl InstallerOperation {
 
 impl eframe::App for InstallerApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let relocation_preview = self
+            .root_relocation_preview_receiver
+            .as_ref()
+            .and_then(|receiver| receiver.try_recv().ok());
+        if let Some(result) = relocation_preview {
+            self.root_relocation_preview_receiver = None;
+            match result {
+                Ok(preview) => {
+                    self.status =
+                        "Copy estimate is ready. Review the destination space before applying."
+                            .to_owned();
+                    self.root_relocation_preview = Some(preview);
+                }
+                Err(error) => {
+                    self.root_relocation_preview = None;
+                    self.status = error;
+                }
+            }
+        }
+        let progress = self
+            .progress_receiver
+            .as_ref()
+            .and_then(|receiver| receiver.try_iter().last());
+        if let Some(progress) = progress {
+            self.status = progress;
+        }
         if let Some(result) = self
             .receiver
             .as_ref()
             .and_then(|receiver| receiver.try_recv().ok())
         {
+            let relocation_succeeded = self.root_relocation_cancel.is_some() && result.is_ok();
             self.receiver = None;
             self.progress_receiver = None;
+            self.root_relocation_cancel = None;
+            if relocation_succeeded {
+                self.selected_vapor_root = self.root_relocation_destination.trim().to_owned();
+                self.installation = self.selected_root_path().and_then(|root| {
+                    let entrypoint =
+                        vapor_installer::standalone::active_entrypoint_at(&root).ok()?;
+                    let release_root = entrypoint.parent()?.parent()?.parent()?;
+                    vapor_core::VaporInstallation::from_explicit_root(release_root.to_path_buf())
+                        .ok()
+                });
+            }
             match result {
                 Ok(result) => {
                     if let Some(role) = result.role {
@@ -1241,8 +1428,32 @@ impl eframe::App for InstallerApp {
                 if self.receiver.is_some() {
                     ui.spinner();
                 }
+                if let Some(cancellation) = &self.root_relocation_cancel
+                    && ui.button("Cancel copy").clicked()
+                {
+                    cancellation.store(true, Ordering::Release);
+                }
             });
         });
+        if let Some((source, destination)) = self.confirm_root_relocation.clone() {
+            egui::Window::new("Copy and select this Vapor root?")
+                .collapsible(false)
+                .resizable(false)
+                .show(ui.ctx(), |ui| {
+                    ui.label(format!("From: {}", source.display()));
+                    ui.label(format!("To: {}", destination.display()));
+                    ui.label("This copies all Vapor-managed files, including tools and Cargo targets. The original remains in place. You must relaunch Vapor from the new root.");
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() {
+                            self.confirm_root_relocation = None;
+                        }
+                        if ui.button("Copy, verify and use new root").clicked() {
+                            self.confirm_root_relocation = None;
+                            self.start_root_relocation(source.clone(), destination.clone());
+                        }
+                    });
+                });
+        }
         if self.confirm_uninstall {
             egui::Window::new("Remove command registration")
                 .collapsible(false)

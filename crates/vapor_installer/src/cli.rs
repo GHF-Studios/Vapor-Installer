@@ -85,6 +85,7 @@ pub fn help_text() -> String {
         "  vapor-installer status [--app-root PATH]",
         "  vapor-installer app install --root DIRECTORY [--channel CHANNEL | --bundle DIRECTORY]",
         "  vapor-installer app select-root --root DIRECTORY",
+        "  vapor-installer app relocate-root --source DIRECTORY --destination DIRECTORY [--apply]",
         "  vapor-installer app update [--root DIRECTORY] [--channel CHANNEL | --bundle DIRECTORY]",
         "  vapor-installer app repair [--root DIRECTORY] [--bundle DIRECTORY]",
         "  vapor-installer app versions [--root DIRECTORY]",
@@ -186,8 +187,71 @@ fn run_role(args: Vec<String>) -> Result<(), String> {
 
 fn run_standalone_app(mut args: Vec<String>, handoff_worker: bool) -> Result<(), String> {
     let command = take_subcommand(&mut args)
-        .ok_or_else(|| "usage: vapor-installer app <install|update|repair|select-root|versions|activate|uninstall|erase-all>".to_owned())?;
+        .ok_or_else(|| "usage: vapor-installer app <install|update|repair|select-root|relocate-root|versions|activate|uninstall|erase-all>".to_owned())?;
     match command.as_str() {
+        "relocate-root" => {
+            if handoff_worker {
+                return Err("--handoff-worker is not valid for app relocate-root".to_owned());
+            }
+            let source = take_required_path_option(&mut args, "--source")?;
+            let destination = take_required_path_option(&mut args, "--destination")?;
+            let apply_count = args.iter().filter(|arg| arg.as_str() == "--apply").count();
+            if apply_count > 1 {
+                return Err("--apply may only be specified once".to_owned());
+            }
+            let apply = apply_count == 1;
+            args.retain(|arg| arg != "--apply");
+            reject_positionals(&args, "app relocate-root")?;
+            let preview = crate::standalone::preview_root_relocation_at(&source, &destination)?;
+            println!("Vapor root: {}", preview.source_root.display());
+            println!("New root: {}", preview.destination_root.display());
+            println!(
+                "Copy estimate: {:.2} GiB across {} files and {} folders.",
+                preview.required_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                preview.file_count,
+                preview.directory_count
+            );
+            println!("Ensure the destination has this much free space plus filesystem overhead.");
+            if !apply {
+                println!(
+                    "Preview only; no files or launcher settings changed. Add --apply to copy, verify, and select the new root."
+                );
+                return Ok(());
+            }
+            println!(
+                "Close Vapor and managed child processes before continuing. The original root will be retained."
+            );
+            let mut last_reported = 0u64;
+            let report = crate::standalone::relocate_root_at_with(
+                &source,
+                &destination,
+                true,
+                || false,
+                |progress| {
+                    if progress.copied_bytes.saturating_sub(last_reported) >= 1024 * 1024 * 1024
+                        || progress.copied_bytes == progress.total_bytes
+                    {
+                        last_reported = progress.copied_bytes;
+                        println!(
+                            "Copied {:.2} / {:.2} GiB{}",
+                            progress.copied_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                            progress.total_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                            progress
+                                .current_path
+                                .as_deref()
+                                .map(|path| format!(" — {}", path.display()))
+                                .unwrap_or_default()
+                        );
+                    }
+                },
+            )?;
+            println!(
+                "Root copy verified and external launchers now point to {}. Relaunch Vapor from that root; the original remains at {}.",
+                report.preview.destination_root.display(),
+                report.preview.source_root.display()
+            );
+            Ok(())
+        }
         "select-root" => {
             if handoff_worker {
                 return Err("--handoff-worker is not valid for app select-root".to_owned());
@@ -437,6 +501,35 @@ fn take_vapor_root(args: &mut Vec<String>) -> Result<Option<PathBuf>, String> {
     drop(iter);
     *args = remaining;
     Ok(root)
+}
+
+fn take_required_path_option(args: &mut Vec<String>, option: &str) -> Result<PathBuf, String> {
+    let mut value = None;
+    let mut remaining = Vec::with_capacity(args.len());
+    let mut iter = args.drain(..);
+    while let Some(argument) = iter.next() {
+        if argument == option {
+            if value.is_some() {
+                return Err(format!("{option} may only be specified once"));
+            }
+            let path = iter
+                .next()
+                .ok_or_else(|| format!("{option} requires an absolute directory path"))?;
+            if path.starts_with("--") || path.is_empty() {
+                return Err(format!("{option} requires an absolute directory path"));
+            }
+            let path = PathBuf::from(path);
+            if !path.is_absolute() {
+                return Err(format!("{option} must be an absolute directory path"));
+            }
+            value = Some(path);
+        } else {
+            remaining.push(argument);
+        }
+    }
+    drop(iter);
+    *args = remaining;
+    value.ok_or_else(|| format!("missing required {option} DIRECTORY"))
 }
 
 fn parse_release_source(args: Vec<String>) -> Result<ReleaseSource, String> {
@@ -952,7 +1045,8 @@ fn print_help() {
 mod ide_command_tests {
     use super::{
         ReleaseSource, WorkspaceOptions, help_text, parse_release_source,
-        resolve_superworkspace_create_root, run_ide, take_vapor_root, uninstall_requires_handoff,
+        resolve_superworkspace_create_root, run_ide, take_required_path_option, take_vapor_root,
+        uninstall_requires_handoff,
     };
     use std::path::PathBuf;
 
@@ -964,9 +1058,37 @@ mod ide_command_tests {
         );
         assert!(help.contains("app repair [--root DIRECTORY] [--bundle DIRECTORY]"));
         assert!(help.contains("app select-root --root DIRECTORY"));
+        assert!(
+            help.contains("app relocate-root --source DIRECTORY --destination DIRECTORY [--apply]")
+        );
         assert!(help.contains("vapor-installer ide status"));
         assert!(help.contains("vapor-installer ide sync"));
         assert!(help.contains("vapor-installer ide repair"));
+    }
+
+    #[test]
+    fn relocation_options_require_unique_absolute_paths() {
+        let mut args = vec![
+            "--source".to_owned(),
+            "/tmp/source".to_owned(),
+            "--dry-run".to_owned(),
+        ];
+        assert_eq!(
+            take_required_path_option(&mut args, "--source").unwrap(),
+            PathBuf::from("/tmp/source")
+        );
+        assert_eq!(args, ["--dry-run"]);
+
+        let mut relative = vec!["--destination".to_owned(), "relative".to_owned()];
+        assert!(take_required_path_option(&mut relative, "--destination").is_err());
+
+        let mut duplicate = vec![
+            "--source".to_owned(),
+            "/tmp/one".to_owned(),
+            "--source".to_owned(),
+            "/tmp/two".to_owned(),
+        ];
+        assert!(take_required_path_option(&mut duplicate, "--source").is_err());
     }
 
     #[test]

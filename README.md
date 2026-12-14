@@ -43,8 +43,20 @@ contains only the explicit root path, is not a data root, and is validated
 against `Vapor-Root.toml`; a missing or stale locator opens the setup chooser.
 Setup and repair refresh it after the owner selects or confirms a root.
 
-After manually moving the whole Vapor folder, use `app select-root` to verify
-the moved root and refresh only the external launcher locator:
+To copy and verify an entire Vapor root to another drive, preview the required
+space first, close Vapor and its managed child processes, then explicitly apply
+the operation:
+
+```text
+vapor-installer app relocate-root --source "/mnt/Old Drive/Vapor" --destination "/mnt/New Drive/Vapor"
+vapor-installer app relocate-root --source "/mnt/Old Drive/Vapor" --destination "/mnt/New Drive/Vapor" --apply
+```
+
+This retains the old root and updates only the external launcher locator after
+the destination verifies. Relaunch Vapor from the new root. Cargo may rebuild
+artifacts that contain the old absolute path; portable permission bits do not
+preserve full OS ACLs, and directory timestamps are not preserved. To register
+a root that was moved manually by the user, use `app select-root` instead:
 
 ```text
 vapor-installer app select-root --root "/mnt/Big Fat Storage/Vapor"
@@ -80,6 +92,10 @@ vapor-installer app install --root DIRECTORY [--channel CHANNEL | --bundle DIREC
 
 vapor-installer app select-root --root DIRECTORY
   -> validate an existing install and refresh the external launcher locator
+
+vapor-installer app relocate-root --source DIRECTORY --destination DIRECTORY [--apply]
+  -> estimate then copy and verify the full root, retain the original, and
+     repoint the external launcher locator only after successful verification
 
 vapor-installer install [--app-root PATH]
   -> legacy installed-app/player setup adapter; not first-time root selection
