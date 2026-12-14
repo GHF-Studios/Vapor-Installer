@@ -563,14 +563,15 @@ fn schedule_windows_maintenance_handoff(
     };
     let payload = maintenance_helper_payload(&bin_directory)?;
     assert_helper_payload_is_safe(&payload, &bin_directory)?;
-    let logs = vapor_root.join("logs");
+    let root_layout = vapor_product_layout::VaporRootLayout::from_root(vapor_root.clone());
+    let logs = root_layout.logs();
     let vapor_root_metadata = fs::symlink_metadata(&vapor_root)
         .map_err(|error| format!("could not inspect Vapor User Data: {error}"))?;
     if vapor_root_metadata.file_type().is_symlink() || !vapor_root_metadata.is_dir() {
         return Err("Vapor User Data is not a real directory".to_owned());
     }
     create_managed_directory(&logs, "Vapor maintenance logs")?;
-    let handoff_root = vapor_root.join("tmp");
+    let handoff_root = root_layout.temporary();
     create_managed_directory(&handoff_root, "Vapor maintenance staging")?;
 
     let (stage, log_path) = create_maintenance_handoff_directory(&handoff_root, &logs)?;
