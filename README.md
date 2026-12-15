@@ -34,14 +34,12 @@ not assumed defaults. Setup refuses to adopt an unrelated nonempty directory.
 The canonical Vapor Superworkspace and Vapor-cloned first-party checkouts live
 under `<root>/sources`. A user may explicitly open an authored project elsewhere;
 that project remains user-owned and is not included in the root's move/restore
-guarantee. Host OS registrations (PATH/profile/registry/desktop links), host
-dependencies, Steam-owned product payloads, and the downloaded setup bootstrap
-remain outside the root by ownership; they are not alternate Vapor data roots.
-Setup writes the selected root path to a small `.vapor-root` locator in the
-user's home so Steam launch scripts on another drive can find it. That file
-contains only the explicit root path, is not a data root, and is validated
-against `Vapor-Root.toml`; a missing or stale locator opens the setup chooser.
-Setup and repair refresh it after the owner selects or confirms a root.
+guarantee. Host OS registrations (PATH/profile/registry/desktop links) are not created.
+The install places a stable launcher at `<root>/bin/vapor` (or `vapor.cmd` on
+Windows); it resolves the nearest root marker from its own location, so moving
+a verified root copy does not require a home-directory pointer or PATH change.
+Host dependencies, Steam-owned product payloads, and the downloaded setup
+bootstrap remain separately owned and are not Vapor data roots.
 
 To copy and verify an entire Vapor root to another drive, preview the required
 space first, close Vapor and its managed child processes, then explicitly apply
@@ -52,19 +50,18 @@ vapor-installer app relocate-root --source "/mnt/Old Drive/Vapor" --destination 
 vapor-installer app relocate-root --source "/mnt/Old Drive/Vapor" --destination "/mnt/New Drive/Vapor" --apply
 ```
 
-This retains the old root and updates only the external launcher locator after
-the destination verifies. Relaunch Vapor from the new root. Cargo may rebuild
+This retains the old root and verifies the copy. Launch Vapor from the new
+root's `bin` directory. Cargo may rebuild
 artifacts that contain the old absolute path; portable permission bits do not
 preserve full OS ACLs, and directory timestamps are not preserved. To register
-a root that was moved manually by the user, use `app select-root` instead:
+a root-local launcher for an existing installation, use `app ensure-launcher`:
 
 ```text
-vapor-installer app select-root --root "/mnt/Big Fat Storage/Vapor"
+vapor-installer app ensure-launcher --root "/mnt/Big Fat Storage/Vapor"
 ```
 
-The Installer GUI exposes the same operation as **Use this existing Vapor
-folder**. Selection does not move or delete files. The previous folder remains
-intact and can be selected again to roll back launcher routing.
+The Installer GUI exposes the same operation as **Ensure this root has a Vapor
+launcher**. It does not change a machine-wide selection or move or delete files.
 
 The selected root used by the current Linux development installation has not
 been migrated. Existing files are preserved until an explicit copy/verify/
@@ -90,12 +87,11 @@ vapor-installer status
 vapor-installer app install --root DIRECTORY [--channel CHANNEL | --bundle DIRECTORY]
   -> install a signed standalone release under the explicitly selected root
 
-vapor-installer app select-root --root DIRECTORY
-  -> validate an existing install and refresh the external launcher locator
+vapor-installer app ensure-launcher --root DIRECTORY
+  -> validate an existing install and create its root-local launcher
 
 vapor-installer app relocate-root --source DIRECTORY --destination DIRECTORY [--apply]
-  -> estimate then copy and verify the full root, retain the original, and
-     repoint the external launcher locator only after successful verification
+  -> estimate then copy and verify the full root, retaining the original
 
 vapor-installer install [--app-root PATH]
   -> legacy installed-app/player setup adapter; not first-time root selection

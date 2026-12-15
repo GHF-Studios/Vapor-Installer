@@ -84,7 +84,7 @@ pub fn help_text() -> String {
         "Usage",
         "  vapor-installer status [--app-root PATH]",
         "  vapor-installer app install --root DIRECTORY [--channel CHANNEL | --bundle DIRECTORY]",
-        "  vapor-installer app select-root --root DIRECTORY",
+        "  vapor-installer app ensure-launcher --root DIRECTORY",
         "  vapor-installer app relocate-root --source DIRECTORY --destination DIRECTORY [--apply]",
         "  vapor-installer app update [--root DIRECTORY] [--channel CHANNEL | --bundle DIRECTORY]",
         "  vapor-installer app repair [--root DIRECTORY] [--bundle DIRECTORY]",
@@ -187,7 +187,7 @@ fn run_role(args: Vec<String>) -> Result<(), String> {
 
 fn run_standalone_app(mut args: Vec<String>, handoff_worker: bool) -> Result<(), String> {
     let command = take_subcommand(&mut args)
-        .ok_or_else(|| "usage: vapor-installer app <install|update|repair|select-root|relocate-root|versions|activate|uninstall|erase-all>".to_owned())?;
+        .ok_or_else(|| "usage: vapor-installer app <install|update|repair|ensure-launcher|relocate-root|versions|activate|uninstall|erase-all>".to_owned())?;
     match command.as_str() {
         "relocate-root" => {
             if handoff_worker {
@@ -214,7 +214,7 @@ fn run_standalone_app(mut args: Vec<String>, handoff_worker: bool) -> Result<(),
             println!("Ensure the destination has this much free space plus filesystem overhead.");
             if !apply {
                 println!(
-                    "Preview only; no files or launcher settings changed. Add --apply to copy, verify, and select the new root."
+                    "Preview only; no files changed. Add --apply to copy and verify the selected root."
                 );
                 return Ok(());
             }
@@ -246,32 +246,26 @@ fn run_standalone_app(mut args: Vec<String>, handoff_worker: bool) -> Result<(),
                 },
             )?;
             println!(
-                "Root copy verified and external launchers now point to {}. Relaunch Vapor from that root; the original remains at {}.",
+                "Root copy verified at {}. Launch Vapor from its bin directory; the original remains at {}.",
                 report.preview.destination_root.display(),
                 report.preview.source_root.display()
             );
             Ok(())
         }
-        "select-root" => {
+        "ensure-launcher" => {
             if handoff_worker {
-                return Err("--handoff-worker is not valid for app select-root".to_owned());
+                return Err("--handoff-worker is not valid for app ensure-launcher".to_owned());
             }
             let root = take_vapor_root(&mut args)?.ok_or_else(|| {
-                "app select-root requires `--root` with an absolute folder path".to_owned()
+                "app ensure-launcher requires `--root` with an absolute folder path".to_owned()
             })?;
-            reject_positionals(&args, "app select-root")?;
-            let report = crate::standalone::select_existing_root_at(&root)?;
+            reject_positionals(&args, "app ensure-launcher")?;
+            let report = crate::standalone::ensure_existing_root_launcher_at(&root)?;
             println!(
-                "Vapor {} at {} is selected for external launchers. No files were moved or downloaded.",
+                "Vapor {} at {} has a root-local launcher. No files were moved or downloaded.",
                 report.version,
                 report.root.display()
             );
-            if let Some(previous) = report.previous_root {
-                println!(
-                    "Previous root remains intact at {}; select it again to roll back launcher selection.",
-                    previous.display()
-                );
-            }
             Ok(())
         }
         "install" | "update" => {
@@ -1057,7 +1051,8 @@ mod ide_command_tests {
             help.contains("app install --root DIRECTORY [--channel CHANNEL | --bundle DIRECTORY]")
         );
         assert!(help.contains("app repair [--root DIRECTORY] [--bundle DIRECTORY]"));
-        assert!(help.contains("app select-root --root DIRECTORY"));
+        assert!(help.contains("app ensure-launcher --root DIRECTORY"));
+        assert!(!help.contains("app select-root"));
         assert!(
             help.contains("app relocate-root --source DIRECTORY --destination DIRECTORY [--apply]")
         );

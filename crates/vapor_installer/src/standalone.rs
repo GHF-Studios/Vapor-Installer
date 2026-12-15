@@ -18,7 +18,9 @@ use std::{
     time::Duration,
 };
 use tar::{Archive, EntryType};
-use vapor_product_layout::{StandaloneProductLayout, current_platform_id, initialize_vapor_root};
+use vapor_product_layout::{
+    StandaloneProductLayout, VaporRootLayout, current_platform_id, initialize_vapor_root,
+};
 
 pub use vapor_core::root_relocation::{
     VaporRootRelocationPreview, VaporRootRelocationProgress, VaporRootRelocationReport,
@@ -50,13 +52,9 @@ pub fn relocate_root_at_with(
     is_cancelled: impl FnMut() -> bool,
     report_progress: impl FnMut(VaporRootRelocationProgress),
 ) -> Result<VaporRootRelocationReport, String> {
-    let home = vapor_product_layout::user_home_directory().ok_or_else(|| {
-        "could not locate the user home for Vapor launcher registration".to_owned()
-    })?;
     vapor_core::root_relocation::relocate_vapor_root_with(
         source,
         destination,
-        &home,
         apply,
         is_cancelled,
         report_progress,
@@ -96,10 +94,9 @@ pub struct InstallReport {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RootSelectionReport {
+pub struct RootLauncherReport {
     pub root: PathBuf,
     pub version: String,
-    pub previous_root: Option<PathBuf>,
 }
 
 /// Install the latest signed release for this platform and activate it.
@@ -146,16 +143,12 @@ pub fn repair_bundle_at(bundle: &Path, root: &Path) -> Result<InstallReport, Str
     install_latest_inner("stable", true, Some(bundle), Some(&root))
 }
 
-/// Select an already-installed root for out-of-root launchers without
-/// downloading, moving, initializing, or deleting any Vapor data.
-pub fn select_existing_root_at(root: &Path) -> Result<RootSelectionReport, String> {
-    let home = vapor_product_layout::user_home_directory().ok_or_else(|| {
-        "could not locate the user home for Vapor launcher registration".to_owned()
-    })?;
-    select_existing_root_for_home(root, &home)
+/// Verify an installed root and ensure it has its own stable launcher.
+pub fn ensure_existing_root_launcher_at(root: &Path) -> Result<RootLauncherReport, String> {
+    ensure_existing_root_launcher(root)
 }
 
-fn select_existing_root_for_home(root: &Path, home: &Path) -> Result<RootSelectionReport, String> {
+fn ensure_existing_root_launcher(root: &Path) -> Result<RootLauncherReport, String> {
     let root =
         vapor_product_layout::vapor_root_for(cfg!(windows), None, None, None, None, Some(root))
             .ok_or_else(|| "Vapor root must be an absolute folder path".to_owned())?;
@@ -163,7 +156,7 @@ fn select_existing_root_for_home(root: &Path, home: &Path) -> Result<RootSelecti
         .map_err(|error| format!("could not open selected Vapor root: {error}"))?;
     if !vapor_product_layout::has_valid_vapor_root_marker(&root) {
         return Err(format!(
-            "{} is not a marked Vapor root; no launcher settings were changed",
+            "{} is not a marked Vapor root; no files were changed",
             root.display()
         ));
     }
@@ -186,14 +179,8 @@ fn select_existing_root_for_home(root: &Path, home: &Path) -> Result<RootSelecti
         return Err("selected Vapor root's active entrypoint is missing".to_owned());
     }
 
-    let previous_root = vapor_product_layout::read_registered_vapor_root_at(home);
-    register_root_for_external_launchers_at(home, &root)
-        .map_err(|error| format!("could not register the external Vapor launcher: {error}"))?;
-    Ok(RootSelectionReport {
-        root,
-        version,
-        previous_root,
-    })
+    write_root_launcher(&root)?;
+    Ok(RootLauncherReport { root, version })
 }
 
 fn install_latest_inner(
@@ -271,7 +258,7 @@ fn install_latest_inner(
             layout
                 .activate_version(&manifest.version.to_string())
                 .map_err(|error| error.to_string())?;
-            register_root_for_current_user(layout.vapor_root())?;
+            write_root_launcher(layout.vapor_root())?;
             return Ok(InstallReport {
                 version: manifest.version,
                 channel: manifest.channel,
@@ -377,7 +364,7 @@ fn install_latest_inner(
             )
         })?;
     }
-    register_root_for_current_user(layout.vapor_root())?;
+    write_root_launcher(layout.vapor_root())?;
 
     Ok(InstallReport {
         version: manifest.version,
@@ -1019,74 +1006,33 @@ fn require_existing_vapor_root(root: &Path) -> Result<PathBuf, String> {
     Ok(canonical)
 }
 
-fn register_root_for_current_user(root: &Path) -> Result<(), String> {
-    let home = vapor_product_layout::user_home_directory().ok_or_else(|| {
-            "Vapor installed successfully, but no user home was available to register its external launcher path".to_owned()
-        })?;
-    register_root_for_external_launchers_at(&home, root)
-}
-
-fn register_root_for_external_launchers_at(home: &Path, root: &Path) -> Result<(), String> {
-    register_stable_launcher(home)?;
-    vapor_product_layout::write_registered_vapor_root_at(home, root).map_err(|error| {
-        format!(
-            "Vapor installed successfully, but its external launcher root pointer could not be updated: {error}"
-        )
-    })
-}
-
-/// Register one stable user command which resolves the currently selected root
-/// at launch time. Never pin PATH to a particular drive or Vapor release.
-fn register_stable_launcher(home: &Path) -> Result<(), String> {
+fn write_root_launcher(root: &Path) -> Result<(), String> {
+    let bin = VaporRootLayout::from_root(root.to_path_buf()).bin();
     #[cfg(target_os = "linux")]
     {
         const LAUNCHER: &str =
             include_str!("../../../../resources/vapor/shell-scripts/linux/vapor-launch.sh");
-        let destination = home.join(".local/bin/vapor");
         write_managed_launcher(
-            &destination,
+            &bin.join("vapor"),
             LAUNCHER,
             "#!/bin/sh\n# Vapor managed launcher",
         )?;
-        update_unix_profile(home.join(".profile"))?;
-        let bash_profile = home.join(".bash_profile");
-        if bash_profile.exists() {
-            update_unix_profile(bash_profile)?;
-        }
-        let bashrc = home.join(".bashrc");
-        if bashrc.exists() {
-            update_unix_profile(bashrc)?;
-        }
     }
 
     #[cfg(windows)]
     {
         const LAUNCHER: &str =
             include_str!("../../../../resources/vapor/shell-scripts/windows/vapor-launch.cmd");
-        let destination = home.join(".local/bin/vapor.cmd");
         write_managed_launcher(
-            &destination,
+            &bin.join("vapor.cmd"),
             LAUNCHER,
             "@echo off\r\nREM Vapor managed launcher",
         )?;
-        if register_windows_user_path(&home.join(".local/bin"))? {
-            let registration = home.join(".local/bin/.vapor-path-owned");
-            if let Err(error) = write_managed_launcher(
-                &registration,
-                "Vapor owns this PATH entry.\n",
-                "Vapor owns this PATH entry.",
-            ) {
-                let rollback = remove_windows_user_path_entry(&home.join(".local/bin"));
-                return Err(match rollback {
-                    Ok(()) => format!(
-                        "could not record Vapor PATH ownership; the new PATH entry was rolled back: {error}"
-                    ),
-                    Err(rollback) => format!(
-                        "could not record Vapor PATH ownership: {error}; rollback also failed: {rollback}"
-                    ),
-                });
-            }
-        }
+    }
+
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = bin;
     }
 
     Ok(())
@@ -1130,99 +1076,6 @@ fn write_managed_launcher(
             .map_err(|error| format!("could not make {} executable: {error}", path.display()))?;
     }
     Ok(())
-}
-
-#[cfg(target_os = "linux")]
-fn update_unix_profile(path: PathBuf) -> Result<(), String> {
-    const START: &str = "# >>> Vapor managed PATH >>>";
-    const END: &str = "# <<< Vapor managed PATH <<<";
-    const BLOCK: &str = "# >>> Vapor managed PATH >>>\ncase \":$PATH:\" in *\":$HOME/.local/bin:\"*) ;; *) export PATH=\"$HOME/.local/bin:$PATH\" ;; esac\n# <<< Vapor managed PATH <<<";
-    let mut contents = match fs::symlink_metadata(&path) {
-        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
-            return Err(format!(
-                "refusing to edit non-regular shell profile {}",
-                path.display()
-            ));
-        }
-        Ok(_) => fs::read_to_string(&path)
-            .map_err(|error| format!("could not read {}: {error}", path.display()))?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
-        Err(error) => return Err(format!("could not inspect {}: {error}", path.display())),
-    };
-
-    let lines = contents.lines().collect::<Vec<_>>();
-    let mut filtered = Vec::with_capacity(lines.len());
-    let mut inside = false;
-    for line in lines {
-        if line == START {
-            if inside {
-                return Err(format!("nested Vapor PATH markers in {}", path.display()));
-            }
-            inside = true;
-            continue;
-        }
-        if inside {
-            if line == END {
-                inside = false;
-            }
-            continue;
-        }
-        filtered.push(line);
-    }
-    if inside {
-        return Err(format!(
-            "unterminated Vapor PATH block in {}",
-            path.display()
-        ));
-    }
-    contents = filtered.join("\n");
-    while contents.ends_with('\n') {
-        contents.pop();
-    }
-    if !contents.is_empty() {
-        contents.push_str("\n");
-    }
-    contents.push_str(BLOCK);
-    contents.push('\n');
-    fs::write(&path, contents)
-        .map_err(|error| format!("could not update {}: {error}", path.display()))
-}
-
-#[cfg(windows)]
-fn register_windows_user_path(bin: &Path) -> Result<bool, String> {
-    use std::process::Command;
-    let script = "$bin = $env:VAPOR_USER_BIN; $old = [Environment]::GetEnvironmentVariable('Path', 'User'); $parts = @($old -split ';' | Where-Object { $_ -ne '' }); if (-not ($parts | Where-Object { [string]::Equals($_.TrimEnd('\\'), $bin.TrimEnd('\\'), [StringComparison]::OrdinalIgnoreCase) })) { $parts = @($bin) + $parts; [Environment]::SetEnvironmentVariable('Path', ($parts -join ';'), 'User'); Write-Output 'added' } else { Write-Output 'existing' }";
-    let output = Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .env("VAPOR_USER_BIN", bin)
-        .output()
-        .map_err(|error| format!("could not update the current user's PATH: {error}"))?;
-    if !output.status.success() {
-        return Err("could not update the current user's PATH".to_owned());
-    }
-    Ok(windows_path_entry_was_added(&String::from_utf8_lossy(
-        &output.stdout,
-    )))
-}
-
-#[cfg(windows)]
-fn remove_windows_user_path_entry(bin: &Path) -> Result<(), String> {
-    use std::process::Command;
-    let script = "$bin = [IO.Path]::GetFullPath($env:VAPOR_USER_BIN).TrimEnd([char[]]@([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar)); $old = [Environment]::GetEnvironmentVariable('Path', 'User'); $parts = @($old -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }); $kept = @($parts | Where-Object { $entry = $_; try { $entry = [IO.Path]::GetFullPath($_).TrimEnd([char[]]@([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar)) } catch { }; -not [string]::Equals($entry, $bin, [StringComparison]::OrdinalIgnoreCase) }); [Environment]::SetEnvironmentVariable('Path', ($kept -join ';'), 'User')";
-    let output = Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .env("VAPOR_USER_BIN", bin)
-        .output()
-        .map_err(|error| format!("could not roll back the current user's PATH entry: {error}"))?;
-    if !output.status.success() {
-        return Err("PowerShell could not roll back the current user's PATH entry".to_owned());
-    }
-    Ok(())
-}
-
-#[cfg(any(windows, test))]
-fn windows_path_entry_was_added(output: &str) -> bool {
-    output.lines().any(|line| line.trim() == "added")
 }
 
 fn get_bounded(client: &Client, url: &str, limit: u64) -> Result<Vec<u8>, String> {
@@ -1787,139 +1640,62 @@ impl Drop for StageDirectory {
 mod tests {
     use super::{
         StandaloneMaintenanceAction, absolute_bundle_path, activate_installed_version_at,
-        active_entrypoint_at, active_version_at, installed_versions_at, maintenance_root,
-        managed_release_bin_for_executable, powershell_literal,
-        register_root_for_external_launchers_at, repair_bundle_at, select_existing_root_for_home,
-        uninstall_app_at, verify_local_bundle, windows_maintenance_script,
-        windows_path_entry_was_added,
+        active_entrypoint_at, active_version_at, ensure_existing_root_launcher,
+        installed_versions_at, maintenance_root, managed_release_bin_for_executable,
+        powershell_literal, repair_bundle_at, uninstall_app_at, verify_local_bundle,
+        windows_maintenance_script,
     };
     use semver::Version;
     use std::fs;
     use std::path::Path;
 
     #[test]
-    fn windows_path_ownership_is_recorded_only_when_installer_added_the_entry() {
-        assert!(windows_path_entry_was_added("added\r\n"));
-        assert!(!windows_path_entry_was_added("existing\r\n"));
-        assert!(!windows_path_entry_was_added(
-            "warning: added elsewhere\r\n"
-        ));
-    }
-
-    #[test]
-    fn setup_registers_the_selected_root_for_launchers_outside_that_root() {
+    fn ensuring_root_launcher_creates_it_inside_the_root() {
         let parent = std::env::temp_dir().join(format!(
-            "vapor-launch-root-registration-test-{}-{}",
+            "vapor-root-local-launcher-test-{}-{}",
             std::process::id(),
             NEXT_TEST_ROOT.fetch_add(1, Ordering::Relaxed)
         ));
-        let home = parent.join("home");
-        let root = parent.join("external-drive/Vapor");
-        fs::create_dir_all(&home).unwrap();
-        fs::create_dir_all(&root).unwrap();
-        fs::write(
-            home.join(".profile"),
-            "# preserve this line\n# >>> Vapor managed PATH >>>\nexport VAPOR_HOME='/old/root/release'\nexport PATH=\"$VAPOR_HOME/bin:$PATH\"\n# <<< Vapor managed PATH <<<\n",
-        )
-        .unwrap();
-        fs::write(
-            home.join(".bash_profile"),
-            "# preserve login setup\n# >>> Vapor managed PATH >>>\nexport VAPOR_HOME='/old/root/release'\n# <<< Vapor managed PATH <<<\n",
-        )
-        .unwrap();
-        fs::write(
-            root.join(vapor_product_layout::VAPOR_ROOT_MARKER_FILE_NAME),
-            vapor_product_layout::VAPOR_ROOT_MARKER_CONTENT,
-        )
-        .unwrap();
+        let root = parent.join("chosen/Vapor");
+        create_installed_root(&root);
 
-        register_root_for_external_launchers_at(&home, &root).unwrap();
-        assert_eq!(
-            vapor_product_layout::read_registered_vapor_root_at(&home),
-            Some(root.clone())
-        );
+        ensure_existing_root_launcher(&root).unwrap();
 
         #[cfg(target_os = "linux")]
         {
-            let launcher = fs::read_to_string(home.join(".local/bin/vapor")).unwrap();
-            let profile = fs::read_to_string(home.join(".profile")).unwrap();
-            assert!(launcher.contains("$HOME/.vapor-root"));
-            assert!(profile.contains("# preserve this line"));
-            assert!(profile.contains("$HOME/.local/bin"));
-            assert!(!profile.contains("/old/root/release"));
-            let bash_profile = fs::read_to_string(home.join(".bash_profile")).unwrap();
-            assert!(bash_profile.contains("# preserve login setup"));
-            assert!(bash_profile.contains("$HOME/.local/bin"));
-            assert!(!bash_profile.contains("/old/root/release"));
+            let launcher = fs::read_to_string(root.join("bin/vapor")).unwrap();
+            assert!(launcher.contains("Vapor managed launcher"));
+            assert!(launcher.contains("export VAPOR_ROOT=\"$vapor_root\""));
+            assert!(!launcher.contains("$HOME/.vapor-root"));
         }
-
+        #[cfg(windows)]
+        {
+            let launcher = fs::read_to_string(root.join("bin/vapor.cmd")).unwrap();
+            assert!(launcher.contains("Vapor managed launcher"));
+            assert!(!launcher.contains("%USERPROFILE%\\.vapor-root"));
+        }
         fs::remove_dir_all(parent).unwrap();
     }
 
     #[test]
-    fn selecting_a_moved_root_validates_it_then_refreshes_only_the_locator() {
+    fn ensuring_a_moved_root_launcher_does_not_mutate_the_old_root() {
         let parent = std::env::temp_dir().join(format!(
-            "vapor-reselect-root-test-{}-{}",
+            "vapor-ensure-root-launcher-test-{}-{}",
             std::process::id(),
             NEXT_TEST_ROOT.fetch_add(1, Ordering::Relaxed)
         ));
-        let home = parent.join("home");
         let previous = parent.join("old-drive/Vapor");
         let selected = parent.join("new-drive/Big Fat Storage/Vapor");
-        fs::create_dir_all(&home).unwrap();
         create_installed_root(&previous);
         create_installed_root(&selected);
-        register_root_for_external_launchers_at(&home, &previous).unwrap();
 
-        let report = select_existing_root_for_home(&selected, &home).unwrap();
+        let report = ensure_existing_root_launcher(&selected).unwrap();
 
         assert_eq!(report.root, fs::canonicalize(&selected).unwrap());
         assert_eq!(report.version, "0.5.0-pre-alpha-0.1.6");
-        assert_eq!(
-            vapor_product_layout::read_registered_vapor_root_at(&home),
-            Some(fs::canonicalize(&selected).unwrap())
-        );
+        assert!(selected.join("bin/vapor").is_file());
+        assert!(!previous.join("bin/vapor").exists());
         assert!(previous.join("Vapor-Root.toml").is_file());
-        assert!(selected.join("Vapor-Root.toml").is_file());
-
-        fs::remove_dir_all(parent).unwrap();
-    }
-
-    #[test]
-    fn selecting_an_unmarked_root_preserves_the_existing_locator() {
-        let parent = std::env::temp_dir().join(format!(
-            "vapor-reselect-invalid-root-test-{}-{}",
-            std::process::id(),
-            NEXT_TEST_ROOT.fetch_add(1, Ordering::Relaxed)
-        ));
-        let home = parent.join("home");
-        let previous = parent.join("existing/Vapor");
-        let unrelated = parent.join("unrelated");
-        let incomplete = parent.join("incomplete/Vapor");
-        fs::create_dir_all(&home).unwrap();
-        create_installed_root(&previous);
-        fs::create_dir_all(&unrelated).unwrap();
-        fs::write(unrelated.join("keep.txt"), "preserve me").unwrap();
-        fs::create_dir_all(&incomplete).unwrap();
-        fs::write(
-            incomplete.join(vapor_product_layout::VAPOR_ROOT_MARKER_FILE_NAME),
-            vapor_product_layout::VAPOR_ROOT_MARKER_CONTENT,
-        )
-        .unwrap();
-        register_root_for_external_launchers_at(&home, &previous).unwrap();
-
-        assert!(select_existing_root_for_home(&unrelated, &home).is_err());
-        assert!(select_existing_root_for_home(&incomplete, &home).is_err());
-
-        assert_eq!(
-            vapor_product_layout::read_registered_vapor_root_at(&home),
-            Some(fs::canonicalize(&previous).unwrap())
-        );
-        assert_eq!(
-            fs::read_to_string(unrelated.join("keep.txt")).unwrap(),
-            "preserve me"
-        );
-
         fs::remove_dir_all(parent).unwrap();
     }
 

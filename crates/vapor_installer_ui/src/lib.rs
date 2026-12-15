@@ -274,22 +274,19 @@ impl InstallerApp {
         });
     }
 
-    fn select_existing_standalone_root(&mut self) {
+    fn ensure_existing_standalone_root_launcher(&mut self) {
         let Some(root) = self.selected_root_path() else {
-            self.status = "Choose an absolute Vapor folder before selecting it.".to_owned();
+            self.status = "Choose an absolute Vapor root first.".to_owned();
             return;
         };
         let (sender, receiver) = mpsc::channel();
         self.receiver = Some(receiver);
-        self.status = format!(
-            "Verifying the existing Vapor installation at {}…",
-            root.display()
-        );
+        self.status = format!("Checking the Vapor installation at {}…", root.display());
         thread::spawn(move || {
-            let result = vapor_installer::standalone::select_existing_root_at(&root).map(|report| {
+            let result = vapor_installer::standalone::ensure_existing_root_launcher_at(&root).map(|report| {
                 InstallerTaskResult {
                     message: format!(
-                        "Vapor {} at {} is selected for external launchers. No files were moved or downloaded. The previous root remains intact; select it again to roll back.",
+                        "Vapor {} has a root-local launcher at {}. No files were moved or downloaded.",
                         report.version,
                         report.root.display()
                     ),
@@ -546,7 +543,7 @@ impl InstallerApp {
                 self.root_relocation_preview = None;
             }
             ui.small("Example: /mnt/Big Fat 1TB Storage/Vapor or E:\\Big Fat 1TB Storage\\Vapor");
-            ui.small("After moving an existing Vapor folder, select it here to refresh Steam and other external launchers. The folder itself is not copied or changed.");
+            ui.small("After moving an existing Vapor folder, launch it from its root-local bin directory. This operation does not move or rewrite the folder.");
             let selected_root = self.selected_root_path();
             match selected_root.as_deref().map(vapor_installer::standalone::active_version_at) {
                 Some(Ok(Some(version))) => ui.label(format!("Active release: {version}")),
@@ -608,11 +605,11 @@ impl InstallerApp {
                 .add_enabled(
                     self.can_start_operation()
                         && self.selected_root_path().is_some(),
-                    egui::Button::new("Use this existing Vapor folder"),
+                    egui::Button::new("Ensure this root has a Vapor launcher"),
                 )
                 .clicked()
             {
-                self.select_existing_standalone_root();
+                self.ensure_existing_standalone_root_launcher();
             }
             if ui
                 .add_enabled(
