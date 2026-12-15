@@ -34,10 +34,14 @@ not assumed defaults. Setup refuses to adopt an unrelated nonempty directory.
 The canonical Vapor Superworkspace and Vapor-cloned first-party checkouts live
 under `<root>/sources`. A user may explicitly open an authored project elsewhere;
 that project remains user-owned and is not included in the root's move/restore
-guarantee. Host OS registrations (PATH/profile/registry/desktop links) are not created.
-The install places a stable launcher at `<root>/bin/vapor` (or `vapor.cmd` on
-Windows); it resolves the nearest root marker from its own location, so moving
-a verified root copy does not require a home-directory pointer or PATH change.
+guarantee. Installing Vapor creates a stable launcher at `<root>/bin/vapor` (or
+`vapor.cmd` on Windows) and registers that launcher for the current user: Linux
+shell profiles prepend `<root>/bin`, while Windows user PATH points to the same
+directory. These OS-owned entries are only command-discovery pointers; Vapor's
+apps and mutable data remain under the selected root. Repair re-establishes the
+registration, root relocation repoints it after verifying the copy, and ordinary
+uninstall removes it. Player/Developer setup is a separate lifecycle and does
+not control whether Vapor itself is available as `vapor`.
 Host dependencies, Steam-owned product payloads, and the downloaded setup
 bootstrap remain separately owned and are not Vapor data roots.
 
@@ -53,15 +57,17 @@ vapor-installer app relocate-root --source "/mnt/Old Drive/Vapor" --destination 
 This retains the old root and verifies the copy. Launch Vapor from the new
 root's `bin` directory. Cargo may rebuild
 artifacts that contain the old absolute path; portable permission bits do not
-preserve full OS ACLs, and directory timestamps are not preserved. To register
-a root-local launcher for an existing installation, use `app ensure-launcher`:
+preserve full OS ACLs, and directory timestamps are not preserved. To repair
+the root-local launcher and command registration for an existing installation,
+use `app ensure-launcher`:
 
 ```text
 vapor-installer app ensure-launcher --root "/mnt/Big Fat Storage/Vapor"
 ```
 
 The Installer GUI exposes the same operation as **Ensure this root has a Vapor
-launcher**. It does not change a machine-wide selection or move or delete files.
+launcher**. It does not move or delete files; it repoints the current user's
+command registration to the selected root.
 
 The selected root used by the current Linux development installation has not
 been migrated. Existing files are preserved until an explicit copy/verify/

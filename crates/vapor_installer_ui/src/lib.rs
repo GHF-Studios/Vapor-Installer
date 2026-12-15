@@ -263,7 +263,7 @@ impl InstallerApp {
             let result = vapor_installer::standalone::install_latest_at("stable", &selected_root)
                 .map(|report| InstallerTaskResult {
                     message: format!(
-                        "Vapor {} is ready at {}. Steam Play remains available without Vapor.",
+                        "Vapor {} is installed at {}. The `vapor` command is registered for new terminals. Choose Player or Developer setup separately. Steam Play remains available without Vapor.",
                         report.version,
                         report.release_root.display()
                     ),
@@ -286,7 +286,7 @@ impl InstallerApp {
             let result = vapor_installer::standalone::ensure_existing_root_launcher_at(&root).map(|report| {
                 InstallerTaskResult {
                     message: format!(
-                        "Vapor {} has a root-local launcher at {}. No files were moved or downloaded.",
+                        "Vapor {} has a root-local launcher at {} and its command registration was repaired. No files were moved or downloaded.",
                         report.version,
                         report.root.display()
                     ),
@@ -748,12 +748,7 @@ impl InstallerApp {
                         target: target.as_str().to_owned(),
                     }
                 };
-                let mut result = run_service_action(&home, action, true, Some(&progress_sender))?;
-                if promote {
-                    result.message.push_str(
-                        "\nVapor commands are registered on your user PATH. Open a new terminal to use them.",
-                    );
-                }
+                let result = run_service_action(&home, action, true, Some(&progress_sender))?;
                 Ok(result)
             })();
             let _ = sender.send(result);
@@ -1410,8 +1405,8 @@ impl eframe::App for InstallerApp {
                 }
                 InstallerPage::Installation => {
                     ui.add_space(8.0);
-                    ui.heading("Vapor app and device setup");
-                    ui.label("The standalone app, optional developer setup, and their data have separate lifecycle controls.");
+                    ui.heading("Vapor installation and setup");
+                    ui.label("Install or repair the Vapor instance at the selected root here. Player or Developer setup controls the role and its tools separately; changing setup does not uninstall Vapor.");
                     ui.add_space(12.0);
                     self.draw_standalone_panel(ui);
                     ui.add_space(12.0);

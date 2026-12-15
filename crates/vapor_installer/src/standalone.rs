@@ -52,14 +52,21 @@ pub fn relocate_root_at_with(
     is_cancelled: impl FnMut() -> bool,
     report_progress: impl FnMut(VaporRootRelocationProgress),
 ) -> Result<VaporRootRelocationReport, String> {
-    vapor_core::root_relocation::relocate_vapor_root_with(
+    let report = vapor_core::root_relocation::relocate_vapor_root_with(
         source,
         destination,
         apply,
         is_cancelled,
         report_progress,
     )
-    .map_err(|error| error.to_string())
+    .map_err(|error| error.to_string())?;
+    if apply && report.copied {
+        vapor_core::register_standalone_machine_integration_at(destination)
+            .map_err(|error| error.to_string())?;
+        vapor_core::remove_standalone_machine_integration_at(source)
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(report)
 }
 
 /// Resolve the marker-owned root containing an executable.
@@ -180,6 +187,8 @@ fn ensure_existing_root_launcher(root: &Path) -> Result<RootLauncherReport, Stri
     }
 
     write_root_launcher(&root)?;
+    vapor_core::register_standalone_machine_integration_at(&root)
+        .map_err(|error| error.to_string())?;
     Ok(RootLauncherReport { root, version })
 }
 
@@ -259,6 +268,8 @@ fn install_latest_inner(
                 .activate_version(&manifest.version.to_string())
                 .map_err(|error| error.to_string())?;
             write_root_launcher(layout.vapor_root())?;
+            vapor_core::register_standalone_machine_integration_at(layout.vapor_root())
+                .map_err(|error| error.to_string())?;
             return Ok(InstallReport {
                 version: manifest.version,
                 channel: manifest.channel,
@@ -365,6 +376,8 @@ fn install_latest_inner(
         })?;
     }
     write_root_launcher(layout.vapor_root())?;
+    vapor_core::register_standalone_machine_integration_at(layout.vapor_root())
+        .map_err(|error| error.to_string())?;
 
     Ok(InstallReport {
         version: manifest.version,
