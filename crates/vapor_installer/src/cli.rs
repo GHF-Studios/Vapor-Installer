@@ -49,19 +49,18 @@ pub fn run_from_env() -> Result<(), String> {
     }
 
     let command = args.remove(0);
-    match command.as_str() {
-        "status" => {
-            let options = parse_options(args)?;
-            script_bridge::developer_status(options.app_root.as_deref(), quiet)
-        }
+    dispatch_command(&command, args, handoff_worker, quiet)
+}
+
+fn dispatch_command(
+    command: &str,
+    args: Vec<String>,
+    handoff_worker: bool,
+    quiet: bool,
+) -> Result<(), String> {
+    match command {
         "app" => run_standalone_app(args, handoff_worker),
-        "install" => install(parse_options(args)?),
-        "repair" => repair(parse_options(args)?),
-        "uninstall" => uninstall(parse_options(args)?),
-        "erase-all" => erase_all(args),
-        "dev-env" => run_dev_env(args, quiet),
-        "role" => run_role(args),
-        "toolchain" => run_toolchain(args),
+        "setup" => run_setup(args, quiet),
         "superworkspace" => run_superworkspace(args),
         "source" => run_source(args),
         "ide" => run_ide(args),
@@ -82,7 +81,6 @@ pub fn help_text() -> String {
         "Vapor manages Rust, Cargo, and SteamCMD; compatible system Git remains an operating-system prerequisite for Developer workflows.",
         "",
         "Usage",
-        "  vapor-installer status [--app-root PATH]",
         "  vapor-installer app install --root DIRECTORY [--channel CHANNEL | --bundle DIRECTORY]",
         "  vapor-installer app ensure-launcher --root DIRECTORY",
         "  vapor-installer app relocate-root --source DIRECTORY --destination DIRECTORY [--apply]",
@@ -92,33 +90,52 @@ pub fn help_text() -> String {
         "  vapor-installer app activate VERSION [--root DIRECTORY]",
         "  vapor-installer app uninstall [--root DIRECTORY] --confirm",
         "  vapor-installer app erase-all [--confirm]",
-        "  vapor-installer install [--app-root PATH] [--dry-run]",
-        "  vapor-installer repair [--app-root PATH] [--dry-run]",
-        "  vapor-installer uninstall [--app-root PATH] [--dry-run]",
-        "  vapor-installer erase-all [--app-root PATH] [--confirm]",
-        "  vapor-installer dev-env status [--app-root PATH]",
-        "  vapor-installer dev-env install [--app-root PATH] [--dry-run]",
-        "  vapor-installer dev-env uninstall [--app-root PATH] [--dry-run]",
-        "  vapor-installer role status",
-        "  vapor-installer role promote <player|developer>",
-        "  vapor-installer role demote <player|developer>",
-        "  vapor-installer toolchain install [--dry-run]",
+        "  vapor-installer setup status [--app-root PATH]",
+        "  vapor-installer setup player [--app-root PATH] [--dry-run]",
+        "  vapor-installer setup repair [--app-root PATH] [--dry-run]",
+        "  vapor-installer setup developer install|uninstall [--app-root PATH] [--dry-run]",
+        "  vapor-installer setup role status|promote|demote <player|developer>",
+        "  vapor-installer setup toolchain install [--dry-run]",
         "  vapor-installer superworkspace create [--path PATH] [--app-root PATH] [--dry-run]",
         "  vapor-installer source status --super-workspace PATH [--app-root PATH]",
         "  vapor-installer source clone SOURCE_NAME [--super-workspace PATH] [--revision COMMIT] [--app-root PATH] [--dry-run]",
         "  vapor-installer ide status [--app-root PATH]",
         "  vapor-installer ide sync [--app-root PATH]",
         "  vapor-installer ide repair [--super-workspace PATH] [--app-root PATH]",
-        "  vapor-installer ide patch-rustrover [--super-workspace PATH] [--app-root PATH] (compatibility alias)",
         "  vapor-installer ide run --workflow WORKFLOW --super-workspace PATH [--app-root PATH]",
         "  vapor-installer post-install [--app-root PATH]",
         "  vapor-installer pre-uninstall",
         "",
         "Runtime shape",
         "  `app` manages independently versioned Vapor releases under the explicitly selected Vapor root and does not require a Steam app root or developer tools.",
-        "  `dev-env install` reconciles the full Developer role; `toolchain install` prepares only Vapor-managed Rust/Cargo and declared cross-target linkers without changing role.",
+        "  `setup player` prepares Player state without installing Vapor; `setup developer install` reconciles the full Developer role. `app` owns Vapor installation and release maintenance.",
+        "  `setup toolchain install` prepares only Vapor-managed Rust/Cargo and declared cross-target linkers without changing role.",
     ]
     .join("\n")
+}
+
+fn run_setup(mut args: Vec<String>, quiet: bool) -> Result<(), String> {
+    let Some(command) = take_subcommand(&mut args) else {
+        return Err(
+            "missing setup subcommand: status, player, repair, developer, role, or toolchain"
+                .to_owned(),
+        );
+    };
+    match command.as_str() {
+        "status" => {
+            let options = parse_options(args)?;
+            if options.dry_run {
+                return Err("setup status is read-only and does not accept --dry-run".to_owned());
+            }
+            script_bridge::developer_status(options.app_root.as_deref(), quiet)
+        }
+        "player" => setup_player(parse_options(args)?),
+        "repair" => repair_setup(parse_options(args)?),
+        "developer" => run_setup_developer(args, quiet),
+        "role" => run_role(args),
+        "toolchain" => run_toolchain(args),
+        other => Err(format!("unknown setup subcommand '{other}'")),
+    }
 }
 
 fn run_role(args: Vec<String>) -> Result<(), String> {
@@ -180,7 +197,7 @@ fn run_role(args: Vec<String>) -> Result<(), String> {
             Ok(())
         }
         other => Err(format!(
-            "unknown role action '{other}'\nhelp: run `vapor-installer role status`"
+            "unknown role action '{other}'\nhelp: run `vapor-installer setup role status`"
         )),
     }
 }
@@ -567,80 +584,6 @@ fn parse_release_source(args: Vec<String>) -> Result<ReleaseSource, String> {
     }
 }
 
-fn erase_all(args: Vec<String>) -> Result<(), String> {
-    let mut app_root = None;
-    let mut confirmed = false;
-    let mut iter = args.into_iter();
-    while let Some(arg) = iter.next() {
-        match arg.as_str() {
-            "--app-root" => {
-                app_root = Some(PathBuf::from(
-                    iter.next()
-                        .ok_or_else(|| "--app-root requires a path".to_owned())?,
-                ));
-            }
-            "--confirm" => confirmed = true,
-            other => return Err(format!("unknown erase-all option '{other}'")),
-        }
-    }
-    if app_root.is_none() {
-        return erase_standalone_vapor_data(if confirmed {
-            vec!["--confirm".to_owned()]
-        } else {
-            Vec::new()
-        });
-    }
-    let installation = match app_root {
-        Some(root) => vapor_core::VaporInstallation::from_explicit_root(root),
-        None => vapor_core::VaporInstallation::discover(),
-    }
-    .map_err(|error| error.to_string())?;
-    println!("Vapor root: {}", installation.vapor_root().display());
-    if let Ok(state) = vapor_core::source_state(&installation) {
-        let registered_root = state
-            .superworkspace
-            .or(state.active)
-            .or_else(|| (state.known.len() == 1).then(|| state.known[0].clone()));
-        if let Some(root) = registered_root {
-            println!("Registered source workspace: {}", root.display());
-            for name in [".idea", ".run"] {
-                let generated = root.join(name);
-                if generated.exists() {
-                    println!("  generated IDE state: {}", generated.display());
-                }
-            }
-            if let Ok(workspace) = vapor_core::VaporSuperworkspace::discover_from(&root) {
-                for repository in workspace.repositories {
-                    println!("  source checkout: {}", repository.root.display());
-                }
-            }
-            println!("Unrecognized neighboring files in this workspace are preserved.");
-        }
-    }
-    for name in ["state", "rustup-home", "cargo-home", "development"] {
-        let legacy = installation.root.join(name);
-        if legacy.exists() {
-            println!("Legacy Vapor state: {}", legacy.display());
-        }
-    }
-    if !confirmed {
-        return Err("No data was removed. Review the paths above, then repeat with --confirm to permanently erase Vapor data.".to_owned());
-    }
-    let report = vapor_core::uninstall_installation_for(
-        &installation,
-        vapor_core::UninstallOptions {
-            erase_all: true,
-            ..Default::default()
-        },
-    )
-    .map_err(|error| error.to_string())?;
-    println!("Vapor data erased. Machine integration removed.");
-    for path in report.preserved_superworkspace_entries {
-        println!("Preserved: {}", path.display());
-    }
-    Ok(())
-}
-
 fn erase_standalone_vapor_data(mut args: Vec<String>) -> Result<(), String> {
     let root = take_vapor_root(&mut args)?;
     let confirmed = match args.as_slice() {
@@ -702,21 +645,14 @@ fn erase_standalone_vapor_data(mut args: Vec<String>) -> Result<(), String> {
     Ok(())
 }
 
-fn run_dev_env(mut args: Vec<String>, quiet: bool) -> Result<(), String> {
+fn run_setup_developer(mut args: Vec<String>, quiet: bool) -> Result<(), String> {
     let Some(command) = take_subcommand(&mut args) else {
-        return Err("missing dev-env subcommand: status, install, or uninstall".to_owned());
+        return Err("missing setup developer subcommand: install or uninstall".to_owned());
     };
     match command.as_str() {
-        "status" => {
-            let options = parse_options(args)?;
-            if options.dry_run {
-                return Err("ide status is read-only and does not accept --dry-run".to_owned());
-            }
-            script_bridge::developer_status(options.app_root.as_deref(), quiet)
-        }
         "install" => run_tool(ToolScript::SetupDevelopment, parse_options(args)?, quiet),
         "uninstall" => run_tool(ToolScript::TeardownDevelopment, parse_options(args)?, quiet),
-        other => Err(format!("unknown dev-env subcommand '{other}'")),
+        other => Err(format!("unknown setup developer subcommand '{other}'")),
     }
 }
 
@@ -732,9 +668,9 @@ fn run_toolchain(mut args: Vec<String>) -> Result<(), String> {
             Ok(())
         }
         "install" if args.is_empty() => script_bridge::install_managed_toolchain(),
-        "install" => Err("usage: vapor-installer toolchain install [--dry-run]".to_owned()),
+        "install" => Err("usage: vapor-installer setup toolchain install [--dry-run]".to_owned()),
         other => Err(format!(
-            "unknown toolchain subcommand '{other}'; use install"
+            "unknown setup toolchain subcommand '{other}'; use install"
         )),
     }
 }
@@ -860,7 +796,7 @@ fn run_ide(mut args: Vec<String>) -> Result<(), String> {
             }
             Ok(())
         }
-        "repair" | "patch-rustrover" => {
+        "repair" => {
             let options = parse_workspace_options(args)?;
             reject_positionals(&options.positionals, "ide repair")?;
             script_bridge::patch_rustrover_for(
@@ -881,9 +817,9 @@ fn run_tool(script: ToolScript, options: ToolOptions, quiet: bool) -> Result<(),
     script_bridge::run(script, options.app_root.as_deref(), &[], quiet)
 }
 
-fn install(options: ToolOptions) -> Result<(), String> {
+fn setup_player(options: ToolOptions) -> Result<(), String> {
     if options.dry_run {
-        println!("dry-run: would establish Vapor integration and Player setup");
+        println!("dry-run: would prepare Player setup for the installed Vapor instance");
         return Ok(());
     }
     let installation = match options.app_root {
@@ -892,13 +828,16 @@ fn install(options: ToolOptions) -> Result<(), String> {
     }
     .map_err(|error| error.to_string())?;
     let report = crate::prepare_player_setup(&installation)?;
-    println!("Vapor ready at {}", report.installation_root.display());
+    println!(
+        "Player setup ready at {}",
+        report.installation_root.display()
+    );
     Ok(())
 }
 
-fn repair(options: ToolOptions) -> Result<(), String> {
+fn repair_setup(options: ToolOptions) -> Result<(), String> {
     if options.dry_run {
-        println!("dry-run: would prepare Player state and repair the selected Vapor installation");
+        println!("dry-run: would repair Player setup and managed setup state");
         return Ok(());
     }
     let installation = match options.app_root {
@@ -908,29 +847,9 @@ fn repair(options: ToolOptions) -> Result<(), String> {
     .map_err(|error| error.to_string())?;
     let report = crate::repair_installation_for(&installation)?;
     println!(
-        "Repair complete. Installation: {}\nHealthy: {}",
+        "Setup repair complete. Instance: {}\nHealthy: {}",
         report.status.installation_root.display(),
         report.status.is_healthy(),
-    );
-    Ok(())
-}
-
-fn uninstall(options: ToolOptions) -> Result<(), String> {
-    if options.dry_run {
-        println!(
-            "dry-run: would uninstall the selected Vapor app instance while preserving the Vapor root and authored source"
-        );
-        return Ok(());
-    }
-    let installation = match options.app_root {
-        Some(root) => vapor_core::VaporInstallation::from_explicit_root(root),
-        None => vapor_core::VaporInstallation::discover(),
-    }
-    .map_err(|error| error.to_string())?;
-    let report = crate::uninstall_installation_for(&installation)?;
-    println!(
-        "Vapor was removed from {}. User data and authored source were preserved.",
-        report.installation_root.display(),
     );
     Ok(())
 }
@@ -1047,6 +966,9 @@ mod ide_command_tests {
     #[test]
     fn ide_help_exposes_status_sync_and_repair() {
         let help = help_text();
+        assert!(help.contains("vapor-installer setup player"));
+        assert!(help.contains("vapor-installer setup developer install"));
+        assert!(help.contains("vapor-installer setup status"));
         assert!(
             help.contains("app install --root DIRECTORY [--channel CHANNEL | --bundle DIRECTORY]")
         );
@@ -1059,6 +981,22 @@ mod ide_command_tests {
         assert!(help.contains("vapor-installer ide status"));
         assert!(help.contains("vapor-installer ide sync"));
         assert!(help.contains("vapor-installer ide repair"));
+        assert!(!help.contains("vapor-installer install "));
+        assert!(!help.contains("vapor-installer dev-env "));
+    }
+
+    #[test]
+    fn legacy_install_and_dev_env_commands_are_rejected() {
+        assert!(
+            super::dispatch_command("install", Vec::new(), false, false)
+                .unwrap_err()
+                .contains("unknown command 'install'")
+        );
+        assert!(
+            super::dispatch_command("dev-env", Vec::new(), false, false)
+                .unwrap_err()
+                .contains("unknown command 'dev-env'")
+        );
     }
 
     #[test]

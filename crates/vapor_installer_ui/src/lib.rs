@@ -26,7 +26,6 @@ pub struct InstallerApp {
     ide_error: Option<String>,
     ide_sync_message: Option<String>,
     ide_last_check: Option<Instant>,
-    confirm_uninstall: bool,
     confirm_developer_tool_removal: bool,
     confirm_standalone_uninstall: bool,
     confirm_vapor_data_erasure: bool,
@@ -113,7 +112,6 @@ impl InstallerApp {
             ide_error: None,
             ide_sync_message: None,
             ide_last_check: None,
-            confirm_uninstall: false,
             confirm_developer_tool_removal: false,
             confirm_standalone_uninstall: false,
             confirm_vapor_data_erasure: false,
@@ -150,7 +148,6 @@ impl InstallerApp {
             ide_error: None,
             ide_sync_message: None,
             ide_last_check: None,
-            confirm_uninstall: false,
             confirm_developer_tool_removal: false,
             confirm_standalone_uninstall: false,
             confirm_vapor_data_erasure: false,
@@ -188,7 +185,7 @@ impl InstallerApp {
                 InstallerOperation::Install => vapor_installer::prepare_player_setup(&installation)
                     .map(|report| {
                         format!(
-                            "Installed Vapor at {}\nSuperworkspace: {}",
+                            "Player setup ready at {}\nSuperworkspace: {}",
                             report.installation_root.display(),
                             report.superworkspace_root.display(),
                         )
@@ -202,16 +199,6 @@ impl InstallerApp {
                         )
                     })
                 }
-                InstallerOperation::Uninstall => vapor_installer::uninstall_installation_for(
-                    &installation,
-                )
-                .map(|report| {
-                    format!(
-                        "Vapor was removed from {}. User data and authored source were preserved.",
-                        report.installation_root.display(),
-                    )
-                })
-                .map_err(|error| error.to_string()),
             }
             .map(|message| InstallerTaskResult {
                 message,
@@ -782,7 +769,7 @@ impl InstallerApp {
                 if ui
                     .add_enabled(
                         self.can_start_operation() && self.installation.is_some(),
-                        egui::Button::new("Set up Vapor"),
+                        egui::Button::new("Set up Player workspace"),
                     )
                     .clicked()
                 {
@@ -791,7 +778,7 @@ impl InstallerApp {
                 if ui
                     .add_enabled(
                         self.can_start_operation() && self.installation.is_some(),
-                        egui::Button::new("Repair installation"),
+                        egui::Button::new("Repair setup"),
                     )
                     .clicked()
                 {
@@ -815,15 +802,6 @@ impl InstallerApp {
                         ui.monospace(installation.root.display().to_string());
                     }
                     ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .add_enabled(
-                                self.can_start_operation() && self.installation.is_some(),
-                                egui::Button::new("Uninstall Vapor"),
-                            )
-                            .clicked()
-                        {
-                            self.confirm_uninstall = true;
-                        }
                         if ui
                             .add_enabled(
                                 self.can_start_operation() && self.installation.is_some(),
@@ -1231,7 +1209,6 @@ enum InstallerOperation {
     Install,
     Status,
     Repair,
-    Uninstall,
 }
 
 impl InstallerOperation {
@@ -1240,7 +1217,6 @@ impl InstallerOperation {
             Self::Install => "player setup",
             Self::Status => "status check",
             Self::Repair => "repair",
-            Self::Uninstall => "uninstall",
         }
     }
 }
@@ -1441,23 +1417,6 @@ impl eframe::App for InstallerApp {
                         if ui.button("Copy, verify and use new root").clicked() {
                             self.confirm_root_relocation = None;
                             self.start_root_relocation(source.clone(), destination.clone());
-                        }
-                    });
-                });
-        }
-        if self.confirm_uninstall {
-            egui::Window::new("Remove command registration")
-                .collapsible(false)
-                .resizable(false)
-                .show(ui.ctx(), |ui| {
-                    ui.label("This removes the independent Vapor installation and its machine integration. Steam-owned Loo-Cast files, locally installed games, and your user data are not removed by this action.");
-                    ui.horizontal(|ui| {
-                        if ui.button("Cancel").clicked() {
-                            self.confirm_uninstall = false;
-                        }
-                        if ui.button("Remove registration").clicked() {
-                            self.confirm_uninstall = false;
-                            self.run_installer(InstallerOperation::Uninstall);
                         }
                     });
                 });

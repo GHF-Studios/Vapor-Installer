@@ -117,7 +117,7 @@ pub(crate) fn patch_rustrover_for(
         .map_err(|error| error.to_string())?;
     if !toolchain.is_installed() {
         return Err(format!(
-            "Vapor-managed Rust/Cargo is not ready at {}\nrun: vapor-installer dev-env install",
+            "Vapor-managed Rust/Cargo is not ready at {}\nrun: vapor-installer setup developer install",
             toolchain.rustc_path.display()
         ));
     }
