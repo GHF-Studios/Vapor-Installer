@@ -57,7 +57,7 @@ pub(crate) fn run(
 }
 
 /// Show the canonical setup inventory rather than the legacy app-root tool
-/// checklist. The selected installation determines User Data and all managed
+/// checklist. The selected installation determines the Vapor root and all managed
 /// provider roots, so this stays truthful for standalone releases as well as
 /// older app-root installations.
 pub(crate) fn developer_status(app_root: Option<&Path>, quiet: bool) -> Result<(), String> {

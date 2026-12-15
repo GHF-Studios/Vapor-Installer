@@ -376,7 +376,7 @@ fn install_latest_inner(
     })
 }
 
-/// Remove the installed program versions while preserving Vapor User Data,
+/// Remove installed app releases while preserving the selected Vapor root,
 /// configuration, caches, logs, saves, and authored source checkouts.
 pub fn uninstall_app() -> Result<Vec<PathBuf>, String> {
     ensure_maintenance_is_outside_release()?;
@@ -587,9 +587,9 @@ fn schedule_windows_maintenance_handoff(
     let root_layout = vapor_product_layout::VaporRootLayout::from_root(vapor_root.clone());
     let logs = root_layout.logs();
     let vapor_root_metadata = fs::symlink_metadata(&vapor_root)
-        .map_err(|error| format!("could not inspect Vapor User Data: {error}"))?;
+        .map_err(|error| format!("could not inspect selected Vapor root: {error}"))?;
     if vapor_root_metadata.file_type().is_symlink() || !vapor_root_metadata.is_dir() {
-        return Err("Vapor User Data is not a real directory".to_owned());
+        return Err("selected Vapor root is not a real directory".to_owned());
     }
     create_managed_directory(&logs, "Vapor maintenance logs")?;
     let handoff_root = root_layout.temporary();
@@ -1429,25 +1429,23 @@ fn ensure_product_root(layout: &StandaloneProductLayout) -> Result<(), String> {
     let root = layout.root();
     let parent = root
         .parent()
-        .ok_or_else(|| "Vapor product path has no parent".to_owned())?;
-    let vapor_root = parent
-        .parent()
-        .ok_or_else(|| "Vapor User Data path has no parent".to_owned())?;
+        .ok_or_else(|| "Vapor apps path has no parent".to_owned())?;
+    let vapor_root = layout.vapor_root();
     fs::create_dir_all(vapor_root).map_err(|error| {
         format!(
-            "could not create Vapor User Data directory {}: {error}",
+            "could not create selected Vapor root {}: {error}",
             vapor_root.display()
         )
     })?;
     let metadata = fs::symlink_metadata(vapor_root).map_err(|error| {
         format!(
-            "could not inspect Vapor User Data directory {}: {error}",
+            "could not inspect selected Vapor root {}: {error}",
             vapor_root.display()
         )
     })?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
         return Err(format!(
-            "Vapor User Data path is not a real directory: {}",
+            "selected Vapor root is not a real directory: {}",
             vapor_root.display()
         ));
     }
