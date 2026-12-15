@@ -891,7 +891,7 @@ fn install(options: ToolOptions) -> Result<(), String> {
         None => vapor_core::VaporInstallation::discover(),
     }
     .map_err(|error| error.to_string())?;
-    let report = crate::prepare_player_installation(&installation)?;
+    let report = crate::prepare_player_setup(&installation)?;
     println!("Vapor ready at {}", report.installation_root.display());
     Ok(())
 }

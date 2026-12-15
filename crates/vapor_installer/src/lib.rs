@@ -190,7 +190,7 @@ fn format_managed_tool_status(tools: &[vapor_core::ManagedToolInventory]) -> Vec
 /// Prepare the Player workspace and Player receipt as one idempotent setup
 /// operation. The installed app and its command registration have their own
 /// lifecycle. CLI and GUI use this same boundary.
-pub fn prepare_player_installation(
+pub fn prepare_player_setup(
     installation: &vapor_core::VaporInstallation,
 ) -> Result<vapor_core::PlayerSetupReport, String> {
     let report =
@@ -206,7 +206,7 @@ pub fn repair_installation_for(
     installation: &vapor_core::VaporInstallation,
 ) -> Result<vapor_core::MaintenanceRepairReport, String> {
     run_installation_repair(
-        || prepare_player_installation(installation).map(|_| ()),
+        || prepare_player_setup(installation).map(|_| ()),
         || vapor_core::repair_managed_state_for(installation).map_err(|error| error.to_string()),
     )
 }

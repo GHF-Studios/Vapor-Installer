@@ -185,15 +185,14 @@ impl InstallerApp {
                 InstallerOperation::Status => {
                     vapor_installer::developer_setup_status_for_installation(&installation)
                 }
-                InstallerOperation::Install => {
-                    vapor_installer::prepare_player_installation(&installation).map(|report| {
+                InstallerOperation::Install => vapor_installer::prepare_player_setup(&installation)
+                    .map(|report| {
                         format!(
                             "Installed Vapor at {}\nSuperworkspace: {}",
                             report.installation_root.display(),
                             report.superworkspace_root.display(),
                         )
-                    })
-                }
+                    }),
                 InstallerOperation::Repair => {
                     vapor_installer::repair_installation_for(&installation).map(|report| {
                         format!(
@@ -737,7 +736,7 @@ impl InstallerApp {
         thread::spawn(move || {
             let result = (|| {
                 if promote {
-                    vapor_installer::prepare_player_installation(&installation)?;
+                    vapor_installer::prepare_player_setup(&installation)?;
                 }
                 let action = if promote {
                     DeveloperAction::PromoteInstallationRole {
