@@ -156,6 +156,17 @@ pub fn ensure_existing_root_launcher_at(root: &Path) -> Result<RootLauncherRepor
 }
 
 fn ensure_existing_root_launcher(root: &Path) -> Result<RootLauncherReport, String> {
+    ensure_existing_root_launcher_with(root, |root| {
+        vapor_core::register_standalone_machine_integration_at(root)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    })
+}
+
+fn ensure_existing_root_launcher_with(
+    root: &Path,
+    register_machine_integration: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<RootLauncherReport, String> {
     let root =
         vapor_product_layout::vapor_root_for(cfg!(windows), None, None, None, None, Some(root))
             .ok_or_else(|| "Vapor root must be an absolute folder path".to_owned())?;
@@ -187,8 +198,7 @@ fn ensure_existing_root_launcher(root: &Path) -> Result<RootLauncherReport, Stri
     }
 
     write_root_launcher(&root)?;
-    vapor_core::register_standalone_machine_integration_at(&root)
-        .map_err(|error| error.to_string())?;
+    register_machine_integration(&root)?;
     Ok(RootLauncherReport { root, version })
 }
 
@@ -1635,7 +1645,7 @@ impl Drop for StageDirectory {
 mod tests {
     use super::{
         StandaloneMaintenanceAction, absolute_bundle_path, activate_installed_version_at,
-        active_entrypoint_at, active_version_at, ensure_existing_root_launcher,
+        active_entrypoint_at, active_version_at, ensure_existing_root_launcher_with,
         installed_versions_at, maintenance_root, managed_release_bin_for_executable,
         powershell_literal, repair_bundle_at, uninstall_app_at, validate_release_payload,
         verify_local_bundle, windows_maintenance_script,
@@ -1706,7 +1716,7 @@ mod tests {
         let root = parent.join("chosen/Vapor");
         create_installed_root(&root);
 
-        ensure_existing_root_launcher(&root).unwrap();
+        ensure_existing_root_launcher_with(&root, |_| Ok(())).unwrap();
 
         #[cfg(target_os = "linux")]
         {
@@ -1736,7 +1746,7 @@ mod tests {
         create_installed_root(&previous);
         create_installed_root(&selected);
 
-        let report = ensure_existing_root_launcher(&selected).unwrap();
+        let report = ensure_existing_root_launcher_with(&selected, |_| Ok(())).unwrap();
 
         assert_eq!(report.root, fs::canonicalize(&selected).unwrap());
         assert_eq!(report.version, "0.5.0-pre-alpha-0.1.6");
