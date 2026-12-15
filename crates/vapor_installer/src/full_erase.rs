@@ -137,7 +137,7 @@ Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
     command.creation_flags(0x0800_0000);
     if let Err(error) = command.spawn() {
         let _ = fs::remove_file(&script_path);
-        return match vapor_core::install_installation_for(&installation) {
+        return match vapor_core::prepare_player_setup_for(&installation) {
             Ok(_) => Err(format!(
                 "Could not start the cleanup handoff: {error}. Vapor command registration was restored."
             )),
@@ -265,7 +265,7 @@ rm -f -- "$0"
     if let Err(error) = command.spawn() {
         let _ = fs::remove_file(&script_path);
         let _ = fs::remove_file(&log_path);
-        return match vapor_core::install_installation_for(&installation) {
+        return match vapor_core::prepare_player_setup_for(&installation) {
             Ok(_) => Err(format!(
                 "Could not start the cleanup handoff: {error}. Vapor command registration was restored."
             )),

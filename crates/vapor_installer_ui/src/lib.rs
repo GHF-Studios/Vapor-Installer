@@ -453,7 +453,7 @@ impl InstallerApp {
                     close_after_handoff: true,
                 }),
                 Ok(None) => vapor_installer::standalone::uninstall_app_at(&root).map(|preserved| {
-                    let mut message = "Vapor program versions were removed. User data and source were preserved; legacy shell/PATH integration was cleaned up.".to_owned();
+                    let mut message = "Vapor program versions were removed. User data and source were preserved; Vapor command registration was cleaned up.".to_owned();
                     for path in preserved {
                         message.push_str(&format!("\nPreserved unrecognized entry: {}", path.display()));
                     }
@@ -1485,7 +1485,7 @@ impl eframe::App for InstallerApp {
                 .collapsible(false)
                 .resizable(false)
                 .show(ui.ctx(), |ui| {
-                    ui.label("This removes the installed Vapor program versions and cleans up legacy shell/PATH entries. Your Vapor settings, caches, logs, saves, and authored source checkouts remain.");
+                    ui.label("This removes the installed Vapor program versions and the Vapor command registration. Your Vapor settings, caches, logs, saves, and authored source checkouts remain.");
                     ui.horizontal(|ui| {
                         if ui.button("Cancel").clicked() {
                             self.confirm_standalone_uninstall = false;

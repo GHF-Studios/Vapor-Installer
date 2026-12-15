@@ -187,13 +187,14 @@ fn format_managed_tool_status(tools: &[vapor_core::ManagedToolInventory]) -> Vec
         .collect()
 }
 
-/// Establish machine integration and the Player receipt as one idempotent
-/// installation operation. CLI and GUI use this same boundary.
+/// Prepare the Player workspace and Player receipt as one idempotent setup
+/// operation. The installed app and its command registration have their own
+/// lifecycle. CLI and GUI use this same boundary.
 pub fn prepare_player_installation(
     installation: &vapor_core::VaporInstallation,
-) -> Result<vapor_core::InstallReport, String> {
+) -> Result<vapor_core::PlayerSetupReport, String> {
     let report =
-        vapor_core::install_installation_for(installation).map_err(|error| error.to_string())?;
+        vapor_core::prepare_player_setup_for(installation).map_err(|error| error.to_string())?;
     setup_player_for_app_root(&installation.root)?;
     Ok(report)
 }
