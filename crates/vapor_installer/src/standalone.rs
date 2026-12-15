@@ -1362,28 +1362,12 @@ fn validate_release_payload(root: &Path) -> Result<(), String> {
             missing.join(", ")
         ));
     }
-    let app_manifest = root.join("App.vapor.toml");
-    let source = fs::read_to_string(&app_manifest).map_err(|error| {
-        format!("standalone release is missing its Vapor App Instance manifest: {error}")
-    })?;
-    let manifest: toml::Value = toml::from_str(&source)
-        .map_err(|error| format!("standalone App.vapor.toml is invalid: {error}"))?;
-    let root_manifest = manifest
-        .get("root")
-        .and_then(toml::Value::as_table)
-        .ok_or_else(|| "standalone App.vapor.toml does not declare [root]".to_owned())?;
-    if root_manifest.get("name").and_then(toml::Value::as_str) != Some("vapor-client")
-        || root_manifest
-            .get("organization")
-            .and_then(toml::Value::as_str)
-            != Some("ghf-studios")
-        || root_manifest.contains_key("steam")
-        || manifest.get("content").is_some()
-    {
-        return Err(
-            "standalone App.vapor.toml must identify Vapor and must not contain Steam or game content metadata"
-                .to_owned(),
-        );
+    let instance = vapor_core::standalone_manifests::read_instance_receipt(root)?;
+    if instance.target != target {
+        return Err(format!(
+            "standalone instance receipt target '{}' does not match signed release target '{target}'",
+            instance.target
+        ));
     }
     Ok(())
 }
@@ -1642,12 +1626,64 @@ mod tests {
         StandaloneMaintenanceAction, absolute_bundle_path, activate_installed_version_at,
         active_entrypoint_at, active_version_at, ensure_existing_root_launcher,
         installed_versions_at, maintenance_root, managed_release_bin_for_executable,
-        powershell_literal, repair_bundle_at, uninstall_app_at, verify_local_bundle,
-        windows_maintenance_script,
+        powershell_literal, repair_bundle_at, uninstall_app_at, validate_release_payload,
+        verify_local_bundle, windows_maintenance_script,
     };
     use semver::Version;
     use std::fs;
     use std::path::Path;
+
+    #[test]
+    fn signed_release_requires_a_product_instance_receipt_not_an_app_manifest() {
+        let root = std::env::temp_dir().join(format!(
+            "vapor-release-receipt-test-{}-{}",
+            std::process::id(),
+            NEXT_TEST_ROOT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let target = super::target_triple().expect("supported test target");
+        let bin = root.join("bin").join(target);
+        fs::create_dir_all(&bin).expect("create runtime bin");
+        for executable in [
+            "vapor-entrypoint",
+            "vapor",
+            "vapor-installer",
+            "vapor-gui",
+            "vapor-client-service",
+            "vapor-steam-provider",
+            "vapor-ide-host",
+        ] {
+            fs::write(
+                bin.join(format!("{executable}{}", std::env::consts::EXE_SUFFIX)),
+                b"runtime",
+            )
+            .expect("write runtime executable");
+        }
+        #[cfg(target_os = "linux")]
+        fs::write(bin.join("libsteam_api.so"), b"runtime").expect("write Steam library");
+        #[cfg(target_os = "windows")]
+        for library in ["steam_api64.dll", "libunwind.dll"] {
+            fs::write(bin.join(library), b"runtime").expect("write runtime library");
+        }
+        fs::write(
+            root.join("App.vapor.toml"),
+            "schema = 1\n\n[root]\nname = \"vapor-client\"\norganization = \"ghf-studios\"\n",
+        )
+        .expect("write old source identity as an App manifest");
+
+        assert!(validate_release_payload(&root).is_err());
+
+        fs::remove_file(root.join("App.vapor.toml")).expect("remove App manifest");
+        fs::write(
+            root.join("Vapor-Instance.vapor.toml"),
+            format!(
+                "schema = 1\n\n[instance]\nproduct = \"ghf-studios/vapor\"\nversion = \"0.5.0-pre-alpha-0.1.15\"\ntarget = \"{target}\"\n"
+            ),
+        )
+        .expect("write product instance receipt");
+
+        validate_release_payload(&root).expect("validate product instance receipt");
+        fs::remove_dir_all(root).expect("remove release fixture");
+    }
 
     #[test]
     fn ensuring_root_launcher_creates_it_inside_the_root() {
@@ -1781,7 +1817,7 @@ mod tests {
         fs::write(entrypoint, b"entrypoint fixture").unwrap();
         fs::write(
             release.join("Vapor-Home.toml"),
-            "schema = 1\n\n[vapor]\nid = \"ghf-studios/vapor\"\n",
+            "schema = 1\n\n[home]\nproduct = \"ghf-studios/vapor\"\n",
         )
         .unwrap();
         fs::write(products.active_version_path(), format!("{version}\n")).unwrap();

@@ -1592,7 +1592,7 @@ mod tests {
         std::fs::create_dir_all(&selected).expect("create app root");
         std::fs::write(
             selected.join("Vapor-Home.toml"),
-            "schema = 1\n\n[vapor]\nid = \"ghf-studios/vapor\"\n",
+            "schema = 1\n\n[home]\nproduct = \"ghf-studios/vapor\"\n",
         )
         .expect("write Vapor home marker");
 

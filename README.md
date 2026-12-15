@@ -187,10 +187,11 @@ it on a clean Windows runner with an isolated explicitly selected Vapor root and
 sidecar. Until that Windows job passes for a published release, packaging and
 static import checks are not runtime proof.
 
-The standalone release archive has its own App Instance manifest. Its source
-template is `Standalone-App.vapor.toml`; the release assembler places it in the
-archive as `App.vapor.toml` with the release version. It must not reuse the
-Steam-owned root `App.vapor.toml`, which contains Loo-Cast product metadata.
+The standalone release archive carries a generated `Vapor-Instance.vapor.toml`
+receipt with its product, release version, and runtime target. The source
+checkout identity, product identity, release policy, and installed-home marker
+remain separate manifests. `App.vapor.toml` keeps its app/depot-root role and is
+not used as Vapor's instance receipt.
 
 On both Linux and Windows the product path is `<selected-root>/apps/vapor`.
 Releases are stored under `releases/` and the active version is an atomically
